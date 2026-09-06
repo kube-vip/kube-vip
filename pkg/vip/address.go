@@ -124,9 +124,9 @@ type network struct {
 	// anycast semantics, e.g. ECMP, must not use DAD
 	dadSkip bool
 
-	// trackedVIPAddresses contains the addresses represented in VIPAddresses.
-	// AddIP and DeleteIP access it while holding link.Lock.
-	trackedVIPAddresses map[string]struct{}
+	// trackedVIPAddress is this network's reference represented in VIPAddresses.
+	// AddIP, DeleteIP, and SetIP access it while holding link.Lock.
+	trackedVIPAddress string
 }
 
 // NewConfig will attempt to provide an interface to the kernel network configuration
@@ -471,43 +471,40 @@ func (configurator *network) shouldSkipDAD(override bool) bool {
 	return override || configurator.dadSkip
 }
 
-func (configurator *network) accountVIPAddressAdd(intf netlink.Link, existing *netlink.Addr) {
-	if existing != nil || configurator.address == nil {
-		return
-	}
-
-	if configurator.trackedVIPAddresses == nil {
-		configurator.trackedVIPAddresses = make(map[string]struct{})
-	}
-	key := configurator.address.String()
-	if _, ok := configurator.trackedVIPAddresses[key]; ok {
-		return
-	}
-
-	family := utils.IPv4Family
-	if utils.IsIPv6(configurator.address.IP.String()) {
-		family = utils.IPv6Family
-	}
-	metrics.VIPAddresses.WithLabelValues(intf.Attrs().Name, family).Inc()
-	configurator.trackedVIPAddresses[key] = struct{}{}
-}
-
-func (configurator *network) accountVIPAddressDelete(intf netlink.Link) {
+func (configurator *network) accountVIPAddressAdd(intf netlink.Link) {
 	if configurator.address == nil {
 		return
 	}
 
 	key := configurator.address.String()
-	if _, ok := configurator.trackedVIPAddresses[key]; !ok {
+	if configurator.trackedVIPAddress == key {
 		return
 	}
-	delete(configurator.trackedVIPAddresses, key)
-
-	family := utils.IPv4Family
-	if utils.IsIPv6(configurator.address.IP.String()) {
-		family = utils.IPv6Family
+	if configurator.trackedVIPAddress != "" {
+		configurator.accountVIPAddressDelete(intf)
 	}
-	metrics.VIPAddresses.WithLabelValues(intf.Attrs().Name, family).Dec()
+
+	metrics.TrackVIPAddress(intf.Attrs().Name, addressFamily(configurator.address), key)
+	configurator.trackedVIPAddress = key
+}
+
+func (configurator *network) accountVIPAddressDelete(intf netlink.Link) {
+	if configurator.trackedVIPAddress == "" {
+		return
+	}
+
+	tracked, err := netlink.ParseAddr(configurator.trackedVIPAddress)
+	if err == nil {
+		metrics.UntrackVIPAddress(intf.Attrs().Name, addressFamily(tracked), configurator.trackedVIPAddress)
+	}
+	configurator.trackedVIPAddress = ""
+}
+
+func addressFamily(address *netlink.Addr) string {
+	if utils.IsIPv6(address.IP.String()) {
+		return utils.IPv6Family
+	}
+	return utils.IPv4Family
 }
 
 // AddIP - Add an IP address to the interface
@@ -542,6 +539,7 @@ func (configurator *network) addIP(intf netlink.Link, precheck bool, skipDAD boo
 	}
 
 	if existing != nil && existing.ValidLft > lifetime {
+		configurator.accountVIPAddressAdd(intf)
 		metrics.VIPOperationsTotal.WithLabelValues("add", "ok").Inc()
 		return false, nil
 	}
@@ -567,7 +565,7 @@ func (configurator *network) addIP(intf netlink.Link, precheck bool, skipDAD boo
 		return false, errors.Wrap(err, fmt.Sprintf("could not add ip to device %q", intf.Attrs().Name))
 	}
 
-	configurator.accountVIPAddressAdd(intf, existing)
+	configurator.accountVIPAddressAdd(intf)
 
 	if configurator.nftables {
 		if err := configurator.configureNFTables(); err != nil {
