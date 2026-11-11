@@ -679,6 +679,20 @@ func generatePodSpec(c *Config, image, imageVersion string, inCluster bool) (*co
 			}
 		}
 
+		// BGP communities attached to all advertised routes
+		if len(c.BGPConfig.Communities) != 0 {
+			bgpConfig = append(bgpConfig, corev1.EnvVar{
+				Name:  bgpCommunities,
+				Value: strings.Join(c.BGPConfig.Communities, ","),
+			})
+		}
+		if len(c.BGPConfig.LargeCommunities) != 0 {
+			bgpConfig = append(bgpConfig, corev1.EnvVar{
+				Name:  bgpLargeCommunities,
+				Value: strings.Join(c.BGPConfig.LargeCommunities, ","),
+			})
+		}
+
 		var peers string
 		if len(c.BGPPeers) != 0 {
 			for x := range c.BGPPeers {

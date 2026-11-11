@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- BGP communities for advertised routes
+  - Attaches standard ([RFC 1997](https://www.rfc-editor.org/rfc/rfc1997)) and large ([RFC 8092](https://www.rfc-editor.org/rfc/rfc8092)) BGP communities to every control plane and Service VIP route kube-vip advertises
+  - Standard communities are written as `<0-65535>:<0-65535>` or as a well-known community name (e.g. `no-export`), large communities as `<0-4294967295>:<0-4294967295>:<0-4294967295>`
+  - Invalid communities are rejected at startup
+  - Configuration via environment variables, CLI flags or the runtime configuration file:
+    - `bgp_communities` / `--bgpCommunities` / `bgpConfig.communities`: comma-separated standard communities
+    - `bgp_large_communities` / `--bgpLargeCommunities` / `bgpConfig.largeCommunities`: comma-separated large communities
 - Configurable BFD multihop and destination port for BGP peers, as two optional values after the BFD options of `bgp_peers` / `--bgppeers` (e.g. `true;300;300;3;true;4784`) and as `bfdMultihop` / `bfdPort` in the configuration file. Fixes #1905.
 - Accept an IPv6 address in the per-peer `mpbgp_ipv6` option of `bgp_peers` / `--bgppeers` when it is enclosed in square brackets (e.g. `mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]`), like the address of the peer. The `mpbgp_ipv6` environment variable and `mpbgpIPv6` in the configuration file accept the square brackets too. Before, the colons in the address were read as field separators, which cut the address short, dropped any BFD options that followed it, or failed with an unrelated BFD configuration error. A per-peer address without square brackets, empty or unbalanced square brackets (in any of the three places), or more fields than a peer has are now rejected with an error, so a configuration that was silently cut short before now fails to load.
 - BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)) support in BGP mode, so BGP sessions and routes can be monitored from a BMP station. Fixes #1605.
