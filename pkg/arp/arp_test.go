@@ -44,6 +44,7 @@ func (s *stubNetwork) DeleteIP() (bool, error) {
 	}
 	return true, nil
 }
+func (s *stubNetwork) ReleaseAddressMetric()         {}
 func (s *stubNetwork) DeleteRoute() error            { return nil }
 func (s *stubNetwork) UpdateRoutes() (bool, error)   { return false, nil }
 func (s *stubNetwork) IsSet() (*netlink.Addr, error) { return nil, nil }

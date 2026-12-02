@@ -54,6 +54,10 @@ type Network interface {
 	AddRoute(precheck bool) (bool, error)
 	ReplaceRoute() error
 	DeleteIP() (bool, error)
+	// ReleaseAddressMetric drops this network's kube_vip_vip_addresses
+	// reference without deleting the address, for a VIP that another owner
+	// still advertises.
+	ReleaseAddressMetric()
 	DeleteRoute() error
 	UpdateRoutes() (bool, error)
 	IsSet() (*netlink.Addr, error)
@@ -1154,6 +1158,17 @@ func (configurator *network) DeleteIP() (bool, error) {
 		return deleteErr
 	})
 	return deleted, err
+}
+
+// ReleaseAddressMetric drops this network's kube_vip_vip_addresses reference
+// without deleting the address.
+func (configurator *network) ReleaseAddressMetric() {
+	configurator.mu.Lock()
+	defer configurator.mu.Unlock()
+	_ = configurator.link.WithInterface(func(intf netlink.Link) error {
+		configurator.accountVIPAddressDelete(intf)
+		return nil
+	})
 }
 
 func (configurator *network) deleteIP(intf netlink.Link) (bool, error) {
