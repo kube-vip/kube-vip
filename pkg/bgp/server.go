@@ -36,6 +36,9 @@ type Server struct {
 	// communities and largeCommunities are attached to every advertised path
 	communities      []uint32
 	largeCommunities []*bgp.LargeCommunity
+
+	// peerPorts maps a peer's neighbor address to its configured remote port.
+	peerPorts sync.Map
 }
 
 // NewBGPServer takes a configuration and returns a running BGP server instance
