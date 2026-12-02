@@ -46,3 +46,13 @@ func TestCountEgressSNATRules(t *testing.T) {
 		t.Fatalf("countEgressSNATRules() = %d, want 1", got)
 	}
 }
+
+func TestNATTableUnavailable(t *testing.T) {
+	missing := fmt.Errorf("running [ip6tables -t nat -S POSTROUTING]: exit status 3: ip6tables v1.8.10 (legacy): can't initialize ip6tables table `nat': Table does not exist (do you need to insmod?)")
+	if !natTableUnavailable(missing) {
+		t.Fatal("missing NAT table was not treated as unavailable")
+	}
+	if natTableUnavailable(fmt.Errorf("running [ip6tables -t nat -S POSTROUTING]: exit status 4: Another app is currently holding the xtables lock")) {
+		t.Fatal("lock contention was treated as an unavailable NAT table")
+	}
+}
