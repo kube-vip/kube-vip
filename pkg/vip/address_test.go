@@ -147,3 +147,40 @@ func TestVIPAddressGaugeCountsExistingAddressOnReclaim(t *testing.T) {
 	}
 	n.accountVIPAddressDelete(intf)
 }
+
+func TestVIPAddressGaugeSharedVIPReleasesEveryOwner(t *testing.T) {
+	metrics.VIPAddresses.Reset()
+	t.Cleanup(metrics.VIPAddresses.Reset)
+
+	intf := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "shared0"}}
+	owners := make([]*network, 2)
+	for i := range owners {
+		address, err := netlink.ParseAddr("192.0.2.30/32")
+		if err != nil {
+			t.Fatalf("parsing test address: %v", err)
+		}
+		owners[i] = &network{address: address}
+		owners[i].accountVIPAddressAdd(intf)
+	}
+	if got := testutil.ToFloat64(metrics.VIPAddresses.WithLabelValues("shared0", "IPv4")); got != 1 {
+		t.Fatalf("shared VIP address gauge = %v, want 1", got)
+	}
+
+	// The first owner leaves while the second still advertises the VIP and
+	// only releases its metric reference; the second deletes the address.
+	owners[0].accountVIPAddressDelete(intf)
+	if got := testutil.ToFloat64(metrics.VIPAddresses.WithLabelValues("shared0", "IPv4")); got != 1 {
+		t.Fatalf("shared VIP address gauge after first release = %v, want 1", got)
+	}
+	owners[1].accountVIPAddressDelete(intf)
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.VIPAddresses)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering VIP address gauge: %v", err)
+	}
+	if len(families) != 0 {
+		t.Fatalf("VIP address series remains after final teardown: %v", families)
+	}
+}
