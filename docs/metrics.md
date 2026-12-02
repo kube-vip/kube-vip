@@ -1,11 +1,12 @@
 # kube-vip Prometheus metrics
 
-kube-vip exposes Prometheus metrics from every kube-vip process. The metrics
-endpoint is enabled by default at `:2112/metrics` and can be configured with
-the `--prometheusHTTPServer` flag, the `prometheusHTTPServer` configuration
-field, or the `prometheus_server` environment variable. The flag defaults to
-`:2112`; configuration-file and environment values override it only when they
-are non-empty.
+`kube-vip manager` exposes Prometheus metrics. The `service` command does not
+start a metrics endpoint. The endpoint is enabled by default at `:2112/metrics`
+and can be configured with the `--prometheusHTTPServer` flag, the
+`prometheus_server` environment variable, or the `prometheusHTTPServer`
+configuration field. A flag wins over the environment, and the environment wins
+over the configuration file. An explicitly set empty value from any of these
+sources disables the endpoint.
 
 Scrape each kube-vip pod or node-local process separately. Most gauges describe
 the state managed by that process, while counters and histograms describe work
@@ -29,14 +30,14 @@ backends grow.
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `kube_vip_manager_all_services_events_total` | Counter | `type` | Events received by the service watcher. `type` is a Kubernetes watch event such as `ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`, or `ERROR`. |
+| `kube_vip_manager_all_services_events` | Counter | `type` | Events received by the service watcher. `type` is a Kubernetes watch event such as `ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK`, or `ERROR`. |
 | `kube_vip_leader_election_transitions_total` | Counter | `lease_name` | Number of observed transitions into leadership for a lease. A high rate can indicate instability. |
 | `kube_vip_is_leader` | Gauge | `node`, `lease_name` | `1` when the labeled node currently holds the lease, otherwise `0`. |
 | `kube_vip_watcher_loops` | Gauge | `kind` | Number of live watcher goroutines. Current kinds are `service`, `endpoint`, `lease`, and `node`. Endpoint and lease watchers are per service. |
 | `kube_vip_election_loops` | Gauge | `type` | Number of live leader-election loops. Current types are `kubernetes` and `etcd`. |
 | `kube_vip_service_election_loops` | Gauge | `namespace`, `name` | Live per-service leader-election restart loops on this node. A value greater than `1` indicates leaked loops. |
 | `kube_vip_service_election_attempts_total` | Counter | `namespace`, `name` | Attempts made by a per-service leader-election restart loop. |
-| `kube_vip_service_election_errors_total` | Counter | `namespace`, `name`, `reason` | Per-service election failures. The current failure reason is `no_lease`. |
+| `kube_vip_service_election_errors_total` | Counter | `namespace`, `name`, `reason` | Per-service election failures. The current failure reason is `service_sync`, counted when the elected leader fails to activate the service datapath. |
 
 The loop gauges are balanced at goroutine start and exit. They are useful for
 detecting a leaked watcher or election loop after a service update, leadership
