@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -459,7 +460,15 @@ func shouldDeleteSNATChain(chain *nftables.Chain, chainName, keepTable string) b
 	return chain.Table != nil && chain.Name == chainName && chain.Table.Name != keepTable
 }
 
+// egressRulesGaugeMu serialises reading the ruleset and publishing the count,
+// so an older snapshot from a concurrent Service update cannot overwrite a
+// newer one.
+var egressRulesGaugeMu sync.Mutex
+
 func setEgressRulesGauge(tableName string, IPv6 bool) {
+	egressRulesGaugeMu.Lock()
+	defer egressRulesGaugeMu.Unlock()
+
 	conn, err := nftables.New()
 	if err != nil {
 		slog.Debug("[egress] unable to count nftables SNAT rules", "table", tableName, "err", err)

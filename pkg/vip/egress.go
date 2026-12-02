@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	log "log/slog"
 
@@ -225,10 +226,16 @@ func (e *Egress) observeSNATOperation(op string, err error) {
 	metrics.EgressOperationsTotal.WithLabelValues(op, result).Inc()
 }
 
+// snatRuleCountMu serialises reading the SNAT rules and publishing their count
+// across all Egress clients, so an older snapshot cannot overwrite a newer one.
+var snatRuleCountMu sync.Mutex
+
 func (e *Egress) setSNATRuleCount() {
 	if e.ipTablesClient == nil {
 		return
 	}
+	snatRuleCountMu.Lock()
+	defer snatRuleCountMu.Unlock()
 
 	rules, err := e.ipTablesClient.List(iptables.TableNat, iptables.ChainPOSTROUTING)
 	if err != nil {
@@ -253,14 +260,24 @@ func (e *Egress) setSNATRuleCount() {
 	otherClient, err := iptables.New(options...)
 	if err == nil {
 		otherRules, listErr := otherClient.List(iptables.TableNat, iptables.ChainPOSTROUTING)
-		if listErr != nil {
+		switch {
+		case listErr == nil:
+			count += countEgressSNATRules(otherRules)
+		case natTableUnavailable(listErr):
+			// The other family has no NAT table, so it holds no SNAT rules.
+		default:
 			log.Debug("[egress] unable to count ip6tables SNAT rules", "err", listErr)
 			return
 		}
-		count += countEgressSNATRules(otherRules)
 	}
 
 	metrics.SetEgressRules(iptables.TableNat, count)
+}
+
+// natTableUnavailable reports whether listing failed because the kernel has
+// no NAT table for the family, e.g. ip6tables without IPv6 NAT support.
+func natTableUnavailable(err error) bool {
+	return strings.Contains(err.Error(), "Table does not exist")
 }
 
 func countEgressSNATRules(rules []string) int {
