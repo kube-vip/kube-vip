@@ -20,6 +20,69 @@ The idea behind `kube-vip` is a small self-contained Highly-Available option for
 
 For upgrading an existing install in place (static Pod or DaemonSet), see the [upgrade guide](https://kube-vip.io/docs/upgrade/).
 
+### Upgrading deployments that share Service VIPs
+
+Starting in v1.3.0, kube-vip accepts a shared VIP only when all Services using
+it have `externalTrafficPolicy: Cluster`. With per-Service leader election
+(`svc_election=true`), those Services must also use the same lease.
+
+Check every shared VIP before upgrading from v1.2.x to v1.3.1 or later.
+
+1. List your LoadBalancer Services with `kubectl get services --all-namespaces`.
+   Look for a VIP used by more than one Service. Check the
+   `kube-vip.io/loadbalancerIPs` annotation, the legacy `spec.loadBalancerIP`
+   field, and the assigned external IPs.
+2. If a Service needs `externalTrafficPolicy: Local` to preserve the client
+   source IP, give it its own VIP. Set `kube-vip.io/loadbalancerIPs` to an
+   available address reserved for that Service. Remove its previous
+   `kube-vip.io/leaseName` annotation if present, since only `Cluster` Services
+   can use that annotation. Update any clients and DNS records that use the
+   old address.
+3. To keep a shared VIP, set `externalTrafficPolicy: Cluster` on each Service
+   using it. This can change the client IP seen by the backend. With
+   per-Service election enabled, set `kube-vip.io/leaseName` to the same lease
+   on each Service. A bare lease name resolves in the Service's namespace.
+   If the Services span namespaces, use the same `namespace/name` value and
+   ensure kube-vip can manage the lease in that namespace. Verify that each
+   Service answers on its own port before upgrading.
+
+These two Services use the same VIP and lease in one namespace. Replace the
+example address, selector, and ports with values from your deployment.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+  annotations:
+    kube-vip.io/loadbalancerIPs: "192.0.2.40"
+    kube-vip.io/leaseName: shared-web
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 80
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-alt
+  annotations:
+    kube-vip.io/loadbalancerIPs: "192.0.2.40"
+    kube-vip.io/leaseName: shared-web
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  selector:
+    app: web
+  ports:
+    - port: 8080
+      targetPort: 80
+```
+
 ### BGP forwarding-node advertisements
 
 Set the Service annotation `kube-vip.io/bgp-forwarding-node: "true"` to have
