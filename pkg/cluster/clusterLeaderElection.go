@@ -144,13 +144,20 @@ func (cluster *Cluster) StartCluster(ctx context.Context, c *kubevip.Config,
 }
 
 func (cluster *Cluster) arpHealthCheckLoop(ctx context.Context, c *kubevip.Config, onFailure func()) {
-	period := time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds) * time.Second
-	threshold := c.ControlPlaneHealthCheck.FailureThreshold
-
-	if period <= 0 || threshold <= 0 {
-		log.Error("Invalid control-plane health check configuration", "period", period, "threshold", threshold)
-		return
+	periodSeconds := c.ControlPlaneHealthCheck.PeriodSeconds
+	if periodSeconds <= 0 {
+		log.Warn("Invalid ARP health check period, using default", "configuredPeriod", periodSeconds,
+			"default", kubevip.DefaultControlPlaneHealthCheckPeriodSeconds)
+		periodSeconds = kubevip.DefaultControlPlaneHealthCheckPeriodSeconds
 	}
+
+	threshold := c.ControlPlaneHealthCheck.FailureThreshold
+	if threshold <= 0 {
+		log.Warn("Invalid ARP health check failure threshold, using default", "configuredThreshold", threshold,
+			"default", kubevip.DefaultControlPlaneHealthCheckFailureThreshold)
+		threshold = kubevip.DefaultControlPlaneHealthCheckFailureThreshold
+	}
+	period := time.Duration(periodSeconds) * time.Second
 
 	probe, err := backend.New(&backend.Config{
 		Type:    backend.HTTP,
@@ -169,7 +176,7 @@ func (cluster *Cluster) arpHealthCheckLoop(ctx context.Context, c *kubevip.Confi
 		"address", c.ControlPlaneHealthCheck.Address,
 		"period", period,
 		"timeout", cluster.healthCheckHTTPClient.Timeout,
-		"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
+		"threshold", threshold,
 	)
 
 	consecutiveFailures := 0

@@ -281,6 +281,11 @@ type Etcd struct {
 	Endpoints      []string `yaml:"endpoints"`
 }
 
+const (
+	DefaultControlPlaneHealthCheckPeriodSeconds    = 5
+	DefaultControlPlaneHealthCheckFailureThreshold = 3
+)
+
 // HealthCheck defines HTTP health-check settings for control-plane polling.
 type HealthCheck struct {
 	// Address is the URL to poll to check the health of the control plane.
