@@ -201,6 +201,7 @@ func ensureIPAndSendGratuitous(instance *Instance) {
 	// Normal case: add IP with precheck and normal DAD process
 	if added, err := instance.network.AddIP(true, false); err != nil {
 		log.Warn(err.Error())
+		return
 	} else if added {
 		log.Warn("Re-applied the VIP configuration", "ip", ipString, "interface", iface)
 	}

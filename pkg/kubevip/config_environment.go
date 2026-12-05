@@ -315,6 +315,13 @@ func ParseEnvironment(c *Config) error {
 	}
 
 	// Find if ARP is enabled
+	if value := os.Getenv(svcARPConflictDetection); value != "" {
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			return err
+		}
+		c.ServiceARPConflictDetection = enabled
+	}
 	env = os.Getenv(vipArpRate)
 	if env != "" {
 		i64, err := strconv.ParseInt(env, 10, 32)

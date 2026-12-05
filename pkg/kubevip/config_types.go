@@ -10,7 +10,8 @@ type Config struct {
 	LogTimestampFormat string `yaml:"logTimestampFormat"`
 
 	// EnableARP, will use ARP to advertise the VIP address
-	EnableARP bool `yaml:"enableARP"`
+	EnableARP                   bool `yaml:"enableARP"`
+	ServiceARPConflictDetection bool `yaml:"serviceARPConflictDetection"`
 
 	// EnableBGP, will use BGP to advertise the VIP address
 	EnableBGP bool `yaml:"enableBGP"`

@@ -121,15 +121,28 @@ type network struct {
 
 	// dadSkip marks the address with IFA_F_NODAD on every add:
 	// anycast semantics, e.g. ECMP, must not use DAD
-	dadSkip bool
+	dadSkip          bool
+	probeServiceIPv4 bool
 }
+
+// NetworkOption configures a network before workers can access it.
+type NetworkOption func(*network)
+
+// WithServiceARPConflictDetection enables duplicate address probes for Service IPv4 VIPs.
+func WithServiceARPConflictDetection(n *network) { n.probeServiceIPv4 = true }
 
 // NewConfig will attempt to provide an interface to the kernel network configuration
 func NewConfig(address string, iface string, loGlobalScope bool, subnet string, isDDNS bool,
 	dhcpMode string, requireDualStack, isDualStack bool, tableID int, tableType int, routingProtocol int,
 	dnsMode, forwardMethod, iptablesBackend string, ipvsEnabled bool, ipvsPort uint16, enableSecurity bool,
-	intfMgr *networkinterface.Manager, nftables bool, skipDAD bool) ([]Network, error) {
+	intfMgr *networkinterface.Manager, nftables bool, skipDAD bool, options ...NetworkOption) ([]Network, error) {
 	networks := []Network{}
+	appendNetwork := func(n *network) {
+		for _, option := range options {
+			option(n)
+		}
+		networks = append(networks, n)
+	}
 
 	link, err := netlink.LinkByName(iface)
 	if err != nil {
@@ -183,7 +196,7 @@ func NewConfig(address string, iface string, loGlobalScope bool, subnet string, 
 			result.address.Scope = unix.RT_SCOPE_HOST
 		}
 
-		networks = append(networks, result)
+		appendNetwork(result)
 	} else {
 		// try to resolve the address
 		log.Debug("looking up host", "address", address, "dnsMode", dnsMode)
@@ -212,7 +225,7 @@ func NewConfig(address string, iface string, loGlobalScope bool, subnet string, 
 						dadSkip:          skipDAD,
 					}
 
-					networks = append(networks, result)
+					appendNetwork(result)
 				}
 
 				if strings.EqualFold(dhcpMode, utils.IPv6Family) || strings.EqualFold(dhcpMode, utils.DualFamily) {
@@ -234,7 +247,7 @@ func NewConfig(address string, iface string, loGlobalScope bool, subnet string, 
 						dadSkip:          skipDAD,
 					}
 
-					networks = append(networks, result)
+					appendNetwork(result)
 				}
 
 				return networks, nil
@@ -280,7 +293,7 @@ func NewConfig(address string, iface string, loGlobalScope bool, subnet string, 
 				result.dhcpFamily = strings.ToLower(utils.IPv4Family)
 			}
 
-			networks = append(networks, result)
+			appendNetwork(result)
 		}
 
 	}
@@ -476,7 +489,8 @@ func (configurator *network) AddIP(precheck bool, skipDAD bool, minLifetime ...i
 func (configurator *network) addIP(intf netlink.Link, precheck bool, skipDAD bool, minLifetime ...int) (bool, error) {
 	var existing *netlink.Addr
 	var err error
-	if precheck {
+	probe := configurator.probeServiceIPv4 && configurator.serviceName != "" && configurator.address != nil && configurator.address.IP.To4() != nil
+	if precheck || probe {
 		if existing, err = configurator.isSet(intf); err != nil {
 			return false, errors.Wrap(err, "could not check if address exists")
 		}
@@ -488,7 +502,12 @@ func (configurator *network) addIP(intf netlink.Link, precheck bool, skipDAD boo
 		lifetime = minLifetime[0]
 	}
 
-	if existing != nil && existing.ValidLft > lifetime {
+	if probe && existing == nil {
+		if err := checkServiceIPv4(intf.Attrs().Index, configurator.address.IP); err != nil {
+			return false, fmt.Errorf("%w for %s on %s: %w", ErrServiceIPv4Probe, configurator.address.IP, intf.Attrs().Name, err)
+		}
+	}
+	if precheck && existing != nil && existing.ValidLft > lifetime {
 		return false, nil
 	}
 

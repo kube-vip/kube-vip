@@ -2,6 +2,7 @@ package endpoints
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	"github.com/kube-vip/kube-vip/pkg/nftables"
 	"github.com/kube-vip/kube-vip/pkg/route"
+	"github.com/kube-vip/kube-vip/pkg/vip"
 	"github.com/kube-vip/kube-vip/pkg/wireguard"
 )
 
@@ -89,6 +91,13 @@ func StartService(ctx context.Context, service *v1.Service, serviceInstance *ins
 	for index := range serviceInstance.VIPConfigs {
 		if err := serviceInstance.Clusters[index].StartLoadBalancerService(ctx, serviceInstance.VIPConfigs[index], bgpServer,
 			lease.ServiceNamespacedName(service), wg); err != nil {
+			// A retry starts the whole instance again. Drain the workers already
+			// started by this call, including their ARP registrations.
+			if errors.Is(err, vip.ErrServiceIPv4Probe) {
+				for _, started := range serviceInstance.Clusters[:index] {
+					started.StopAndWait()
+				}
+			}
 			return fmt.Errorf("start load balancer: %w", err)
 		}
 	}

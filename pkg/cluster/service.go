@@ -547,6 +547,9 @@ func (cluster *Cluster) StartLoadBalancerService(ctx context.Context, c *kubevip
 			added, addErr := network.AddIP(false, false)
 			started.ipAdded = existing == nil && added
 			if addErr != nil {
+				if c.EnableARP && c.ServiceARPConflictDetection {
+					return fmt.Errorf("activate Service VIP %s: %w", network.IP(), addErr)
+				}
 				log.Warn(addErr.Error())
 			} else {
 				log.Info("successful add IP", "address", network.IP())
