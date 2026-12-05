@@ -144,6 +144,13 @@ sha256sum --check --ignore-missing kube-vip-checksums.txt
 gh attestation verify kube-vip-linux-amd64 --repo kube-vip/kube-vip
 ```
 
+### IPv4 address conflicts in Service ARP mode
+
+Set `svc_arpConflictDetection=true` to probe an IPv4 Service address before
+kube-vip adds it to an Ethernet interface. A reply from another host or a
+competing probe defers activation. The endpoint watcher retries activation
+after a probe failure. The option defaults to `false`.
+
 ### Runtime configuration files
 
 The `manager` and `service` commands accept strict YAML or JSON configuration

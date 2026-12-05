@@ -2,8 +2,10 @@ package services
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	log "log/slog"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/instance"
 	"github.com/kube-vip/kube-vip/pkg/servicecontext"
 	"github.com/kube-vip/kube-vip/pkg/utils"
+	"github.com/kube-vip/kube-vip/pkg/vip"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -137,10 +140,18 @@ func (p *Processor) watchEndpoint(svcCtx *servicecontext.Context, id string, ser
 	}
 
 	var lastKnownGoodEndpoint string
+	var probeRetry <-chan time.Time
+	var retryEvent watch.Event
 events:
 	for {
 		var event watch.Event
 		select {
+		case <-svcCtx.Ctx.Done():
+			break events
+		case <-probeRetry:
+			// Reconcile the most recent endpoint state on this watcher. A newer
+			// endpoint event or list snapshot supersedes the pending attempt.
+			event = retryEvent
 		case snapshot := <-snapshots:
 			for _, object := range snapshot[:len(snapshot)-1] {
 				if err := epProcessor.ApplyEvent(svcCtx, service, object); err != nil {
@@ -166,6 +177,16 @@ events:
 				&wg, p.clientSet, func(ctx context.Context, service *v1.Service, inst *instance.Instance) error {
 					return p.updateEgressConfiguration(ctx, svcCtx, service, inst)
 				})
+			if errors.Is(err, vip.ErrServiceIPv4Probe) {
+				if probeRetry == nil {
+					log.Warn("Service VIP activation deferred", "service", service.Name, "namespace", service.Namespace, "err", err)
+				}
+				retryEvent = event
+				probeRetry = time.After(time.Second)
+				continue
+			}
+			probeRetry = nil
+			retryEvent = watch.Event{}
 			if restart {
 				continue
 			}

@@ -210,6 +210,9 @@ func generatePodSpec(c *Config, image, imageVersion string, inCluster bool) (*co
 			},
 		},
 	}
+	if c.ServiceARPConflictDetection {
+		newEnvironment = append(newEnvironment, corev1.EnvVar{Name: svcARPConflictDetection, Value: "true"})
+	}
 	if c.Logging != 0 {
 		newEnvironment = append(newEnvironment, corev1.EnvVar{
 			Name:  vipLogLevel,
