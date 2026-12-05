@@ -63,7 +63,7 @@ func (a *ARP) StartServices(ctx context.Context) error {
 			return err
 		}
 	} else {
-		a.GlobalLeader(ctx, a.config.ServicesLeaseName)
+		a.GlobalLeader(ctx, a.config.ServicesLeaseName, true)
 	}
 	return nil
 }

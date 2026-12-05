@@ -103,7 +103,7 @@ func runKubernetesLeaderElectionOrDie(ctx context.Context, run *RunConfig) error
 		// loop still running and another process could
 		// get elected before your background loop finished, violating
 		// the stated goal of the lease.
-		ReleaseOnCancel: true,
+		ReleaseOnCancel: !run.RetainLeaseOnCancel,
 		LeaseDuration:   time.Duration(run.Config.LeaseDuration) * time.Second,
 		RenewDeadline:   time.Duration(run.Config.RenewDeadline) * time.Second,
 		RetryPeriod:     time.Duration(run.Config.RetryPeriod) * time.Second,
@@ -146,6 +146,12 @@ type RunConfig struct {
 	LeaseAnnotations map[string]string
 	VIPs             []string
 	VIPsProvider     func() []string
+	// RetainLeaseOnCancel disables client-go ReleaseOnCancel. The Lease then stays
+	// held until expiry whenever renew() ends: on cancellation, so a restarted
+	// member with the same identity renews it in place, and also on renew failure.
+	// This is intentional: client-go releases before OnStoppedLeading, so a
+	// release would let a peer bind the VIP while this node still removes it.
+	RetainLeaseOnCancel bool
 
 	// onStartedLeading is called when this member starts leading.
 	OnStartedLeading func(context.Context)
