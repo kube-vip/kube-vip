@@ -178,7 +178,7 @@ func (c BMPConfig) Parse() ([]netip.AddrPort, api.AddBmpRequest_MonitoringPolicy
 // <password> - Optional password for BGP authentication (e.g. secret)
 // <multihop> - Optional flag to indicate if this is a multihop peer (true/false, default: false)
 // <port> - Optional BGP port number (default: 179)
-// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=). An IPv6 address is written as is, without square brackets (e.g. mpbgp_nexthop=fixed;mpbgp_ipv6=fd00:100:64::10)
+// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=). An IPv6 address can be written as is or enclosed in square brackets (e.g. mpbgp_nexthop=fixed;mpbgp_ipv6=fd00:100:64::10 or mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00:100:64::10])
 // <BFD options> - Optional BFD parameters (if any) in the format of semicolon-separated values (enable, receive_interval, transmit_interval, detect_multiplier) (e.g. true;300;300;3)
 
 // ParseBGPPeerConfig - take a string and parses it into an array of peers
@@ -284,6 +284,10 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 					mpbgpIPv4 = c[1]
 				case "mpbgp_ipv6":
 					mpbgpIPv6 = c[1]
+					// The address can be enclosed in square brackets, like the address of the peer
+					if strings.HasPrefix(mpbgpIPv6, "[") && strings.HasSuffix(mpbgpIPv6, "]") {
+						mpbgpIPv6 = mpbgpIPv6[1 : len(mpbgpIPv6)-1]
+					}
 				default:
 					return nil, fmt.Errorf("peer configuration parameter '%s' is not supported", c[0])
 				}

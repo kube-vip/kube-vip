@@ -80,6 +80,20 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "multi-protocol, fixed IPv6 nexthop in square brackets",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00:100:64::2]"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00:100:64::2", BFDEnabled: false, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name: "multi-protocol, fixed IPv6 nexthop in square brackets, BFD",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]:true;200;200;5"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: true, BFDReceiveInterval: 200, BFDTransmitInterval: 200, BFDDetectMultiplier: 5},
+			},
+		},
+		{
 			name: "multi-protocol, fixed IPv6 nexthop, empty BFD",
 			args: args{config: "[fd00:100:64::1]:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=fd00::1:"},
 			wantBgpPeers: []BGPPeer{
