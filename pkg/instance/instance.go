@@ -879,6 +879,10 @@ func FetchServiceAddresses(s *v1.Service) ([]string, []string) {
 			var trimmedHostnames []string
 			for _, a := range ips {
 				a = strings.TrimSpace(a)
+				if a == "" {
+					// skip empty entries, e.g. from a trailing comma
+					continue
+				}
 				ip := net.ParseIP(a)
 				if ip == nil {
 					// this is probably a DNS name
