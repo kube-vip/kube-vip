@@ -58,6 +58,47 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "multi-protocol, fixed IPv6 nexthop",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=fd00:100:64::2"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00:100:64::2", BFDEnabled: false, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name: "multi-protocol, fixed IPv6 nexthop followed by another option",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_ipv6=fd00::1;mpbgp_nexthop=fixed,192.168.0.11:65000"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: false, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+				{Address: "192.168.0.11", Port: 179, AS: 65000, MultiHop: false, BFDEnabled: false, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name: "multi-protocol, fixed IPv6 nexthop, BFD",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=fd00::1:true;200;200;5"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: true, BFDReceiveInterval: 200, BFDTransmitInterval: 200, BFDDetectMultiplier: 5},
+			},
+		},
+		{
+			name: "multi-protocol, fixed IPv6 nexthop, empty BFD",
+			args: args{config: "[fd00:100:64::1]:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=fd00::1:"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "fd00:100:64::1", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: false, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name: "multi-protocol, BFD, trailing separator",
+			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=auto_sourceif:true;300;300;3:"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "auto_sourceif", BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name:    "multi-protocol, fixed IPv6 nexthop, incomplete BFD",
+			args:    args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=fd00::1:true;300"},
+			wantErr: true,
+		},
+		{
 			name: "IPv6 bracketed, with password and multihop",
 			args: args{config: "[fd00:100:64::2]:65000:secret:true"},
 			wantBgpPeers: []BGPPeer{

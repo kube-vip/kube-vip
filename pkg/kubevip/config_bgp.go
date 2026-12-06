@@ -178,7 +178,7 @@ func (c BMPConfig) Parse() ([]netip.AddrPort, api.AddBmpRequest_MonitoringPolicy
 // <password> - Optional password for BGP authentication (e.g. secret)
 // <multihop> - Optional flag to indicate if this is a multihop peer (true/false, default: false)
 // <port> - Optional BGP port number (default: 179)
-// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=)
+// <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=). An IPv6 address is written as is, without square brackets (e.g. mpbgp_nexthop=fixed;mpbgp_ipv6=fd00:100:64::10)
 // <BFD options> - Optional BFD parameters (if any) in the format of semicolon-separated values (enable, receive_interval, transmit_interval, detect_multiplier) (e.g. true;300;300;3)
 
 // ParseBGPPeerConfig - take a string and parses it into an array of peers
@@ -262,11 +262,16 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 			port = 179
 		}
 
-		// Look at peer[5] for optional MP-BGP parameters
+		// Look at peer[5] onwards for optional MP-BGP and BFD parameters
+		var mpbgpOptions, bfdOptions string
+		if len(peer) >= 6 {
+			mpbgpOptions, bfdOptions = splitBGPPeerOptions(peer[5:])
+		}
+
 		var mpbgpNexthop, mpbgpIPv4, mpbgpIPv6 string
 
-		if len(peer) >= 6 && peer[5] != "" {
-			configData := strings.Split(peer[5], ";")
+		if mpbgpOptions != "" {
+			configData := strings.Split(mpbgpOptions, ";")
 			for _, cfg := range configData {
 				c := strings.Split(cfg, "=")
 				if len(c) < 2 {
@@ -286,16 +291,16 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 
 		}
 
-		// Look at peer[6] for optional BFD parameters (if any)
+		// Look at the optional BFD parameters (if any)
 		bfdEnabled := false
 		bfdReceiveInterval := uint64(300)
 		bfdTransmitInterval := uint64(300)
 		bfdDetectMultiplier := uint64(3)
 
-		if len(peer) >= 7 && peer[6] != "" {
-			c := strings.Split(peer[6], ";")
+		if bfdOptions != "" {
+			c := strings.Split(bfdOptions, ";")
 			if len(c) < 4 {
-				return nil, fmt.Errorf("BFD configuration error: at least 4 parameters are required (enable, receive_interval, transmit_interval, detect_multiplier) [%s]", peer[6])
+				return nil, fmt.Errorf("BFD configuration error: at least 4 parameters are required (enable, receive_interval, transmit_interval, detect_multiplier) [%s]", bfdOptions)
 			}
 			bfdEnabled, err = strconv.ParseBool(c[0])
 			if err != nil {
@@ -343,6 +348,30 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 		bgpPeers = append(bgpPeers, peerConfig)
 	}
 	return
+}
+
+// splitBGPPeerOptions separates the MP-BGP options of a peer from its BFD
+// options. fields are the colon-separated fields that follow the port.
+//
+// A fixed IPv6 nexthop (e.g. mpbgp_ipv6=fd00::1) contains the field separator,
+// so the MP-BGP options can be spread over several fields. The BFD options are
+// always the last field and never hold a colon or a key=value pair, which
+// tells them apart from the tail of an IPv6 address.
+func splitBGPPeerOptions(fields []string) (mpbgpOptions, bfdOptions string) {
+	// Trailing empty fields hold no options
+	for len(fields) > 2 && fields[len(fields)-1] == "" {
+		fields = fields[:len(fields)-1]
+	}
+	if len(fields) == 1 {
+		return fields[0], ""
+	}
+
+	last := fields[len(fields)-1]
+	if len(fields) == 2 || (strings.Contains(last, ";") && !strings.Contains(last, "=")) {
+		return strings.Join(fields[:len(fields)-1], ":"), last
+	}
+
+	return strings.Join(fields, ":"), ""
 }
 
 func (p *BGPPeer) FindMpbgpAddresses(ap *api.Peer, server *BGPConfig) (string, string, error) {
