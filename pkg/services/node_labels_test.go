@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -122,6 +123,12 @@ func (api *nodeLabelTestAPI) removalPatches() [][]string {
 		patches = append(patches, patch)
 	}
 	return patches
+}
+
+func (api *nodeLabelTestAPI) labelAdditions() []map[string]string {
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	return slices.Clone(api.additions)
 }
 
 // newNodeLabelTestProcessor returns a processor for the Services of the
@@ -284,6 +291,74 @@ func TestRemoveStaleControlPlaneNodeLabel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReconcileRestoresControlPlaneNodeLabel(t *testing.T) {
+	hasIP := map[string]string{kubevip.HasIP: "192.0.2.1"}
+	newLeadingProcessor := func(t *testing.T, api *nodeLabelTestAPI) (*Processor, *labeler.Manager) {
+		t.Helper()
+		processor, labelManager := newNodeLabelTestProcessor(t, api)
+		processor.config.EnableServices = false
+		processor.config.EnableControlPlane = true
+		claimTestNodeLabels(t, processor, controlPlaneLabelOwner, hasIP)
+		return processor, labelManager
+	}
+
+	t.Run("missing label of the leading control plane is added", func(t *testing.T) {
+		api := &nodeLabelTestAPI{labels: map[string]string{}}
+		processor, labelManager := newLeadingProcessor(t, api)
+
+		if err := processor.reconcileNodeLabels(context.Background(), labelManager); err != nil {
+			t.Fatalf("reconcileNodeLabels() error = %v", err)
+		}
+		want := []map[string]string{hasIP}
+		if got := api.labelAdditions(); !slices.EqualFunc(got, want, maps.Equal[map[string]string, map[string]string]) {
+			t.Fatalf("label additions = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("label released during its restore is removed afterwards", func(t *testing.T) {
+		api := &nodeLabelTestAPI{labels: map[string]string{}}
+		processor, labelManager := newLeadingProcessor(t, api)
+		restoring := make(chan struct{})
+		release := make(chan struct{})
+		var restoringOnce, releaseOnce sync.Once
+		// Registered after the server, so it runs before the server waits for
+		// the blocked patch handler.
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		api.onPatch = func() {
+			restoringOnce.Do(func() { close(restoring) })
+			<-release
+		}
+
+		reconciled := make(chan error, 1)
+		go func() { reconciled <- processor.reconcileNodeLabels(context.Background(), labelManager) }()
+		select {
+		case <-restoring:
+		case <-time.After(time.Second):
+			t.Fatal("reconcile did not restore the missing label")
+		}
+
+		removed := make(chan error, 1)
+		go func() { removed <- processor.ControlPlaneNodeLabeler().RemoveLabel(hasIP) }()
+		select {
+		case err := <-removed:
+			t.Fatalf("control plane removed its label before the restore completed, err = %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		releaseOnce.Do(func() { close(release) })
+		if err := <-removed; err != nil {
+			t.Fatalf("RemoveLabel() error = %v", err)
+		}
+		if err := <-reconciled; err != nil {
+			t.Fatalf("reconcileNodeLabels() error = %v", err)
+		}
+		want := [][]string{{kubevip.HasIP}}
+		if got := api.removalPatches(); !slices.EqualFunc(got, want, slices.Equal[[]string]) {
+			t.Fatalf("removal patches = %v, want %v", got, want)
+		}
+	})
 }
 
 // nodeLabelPatch decodes a node label merge patch and returns the labels it

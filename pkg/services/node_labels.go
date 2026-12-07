@@ -26,7 +26,7 @@ const nodeLabelReconcileInterval = 2 * time.Minute
 // claiming one of its labels wait for that patch, so it must stay short.
 const nodeLabelPatchTimeout = 5 * time.Second
 
-// RunNodeLabelReconcile periodically removes the stale node labels of this
+// RunNodeLabelReconcile periodically reconciles the node labels of this
 // process until ctx ends.
 func (p *Processor) RunNodeLabelReconcile(ctx context.Context, nodeLabels node.LabelReader) {
 	if !p.reconcilesNodeLabels() || nodeLabels == nil {
@@ -39,8 +39,8 @@ func (p *Processor) RunNodeLabelReconcile(ctx context.Context, nodeLabels node.L
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := p.RemoveStaleNodeLabels(ctx, nodeLabels); err != nil {
-				log.Warn("removing stale node labels", "err", err)
+			if err := p.reconcileNodeLabels(ctx, nodeLabels); err != nil {
+				log.Warn("reconciling node labels", "err", err)
 			}
 		}
 	}
@@ -49,6 +49,43 @@ func (p *Processor) RunNodeLabelReconcile(ctx context.Context, nodeLabels node.L
 func (p *Processor) reconcilesNodeLabels() bool {
 	return p != nil && p.config != nil && p.config.EnableNodeLabeling && p.clientSet != nil &&
 		(p.config.EnableServices || p.config.EnableControlPlane)
+}
+
+// reconcileNodeLabels restores the missing labels of the leading control
+// plane and removes the stale node labels of this process.
+func (p *Processor) reconcileNodeLabels(ctx context.Context, nodeLabels node.LabelReader) error {
+	labels, err := nodeLabels.Labels(ctx, "")
+	if err != nil {
+		return err
+	}
+	restoreErr := p.restoreControlPlaneNodeLabels(ctx, nodeLabels, labels)
+	return errors.Join(restoreErr, p.removeStaleNodeLabels(ctx, nodeLabels, labels))
+}
+
+// restoreControlPlaneNodeLabels adds the labels claimed by the control plane
+// that labels lacks, e.g. after adding them failed when it started leading.
+// The add is marked as in flight, so the control plane releasing its claim
+// meanwhile removes the labels again once the add is done.
+func (p *Processor) restoreControlPlaneNodeLabels(ctx context.Context, nodeLabels node.LabelReader, labels map[string]string) error {
+	p.nodeLabelMu.Lock()
+	missing := map[string]string{}
+	for key, value := range p.nodeLabelClaims[controlPlaneLabelOwner] {
+		if current, found := labels[key]; (!found || current != value) && p.nodeLabelPatches[key] == nil {
+			missing[key] = value
+		}
+	}
+	if len(missing) == 0 {
+		p.nodeLabelMu.Unlock()
+		return nil
+	}
+	done := p.markNodeLabelPatchLocked(missing)
+	p.nodeLabelMu.Unlock()
+	defer done()
+
+	log.Info("restoring the node label of the leading control plane", "labels", missing)
+	ctx, cancel := context.WithTimeout(ctx, nodeLabelPatchTimeout)
+	defer cancel()
+	return nodeLabels.AddLabelWithContext(ctx, missing)
 }
 
 // RemoveStaleNodeLabels removes the node labels of this process that nothing
@@ -63,6 +100,10 @@ func (p *Processor) RemoveStaleNodeLabels(ctx context.Context, nodeLabels node.L
 	if err != nil {
 		return err
 	}
+	return p.removeStaleNodeLabels(ctx, nodeLabels, labels)
+}
+
+func (p *Processor) removeStaleNodeLabels(ctx context.Context, nodeLabels node.LabelReader, labels map[string]string) error {
 	prefix := kubevip.ServiceProvided + "/"
 	candidates := map[string]string{}
 	for key, value := range labels {

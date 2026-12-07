@@ -45,6 +45,11 @@ func (m *Manager) AddLabel(labels map[string]string) error {
 	log.Debug("add labels to node", "node", m.nodeName)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 	defer cancel()
+	return m.AddLabelWithContext(ctx, labels)
+}
+
+// AddLabelWithContext adds labels to the node using ctx.
+func (m *Manager) AddLabelWithContext(ctx context.Context, labels map[string]string) error {
 	return m.patchNode(ctx, labelOperationAdd, labels)
 }
 

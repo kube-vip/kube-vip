@@ -26,9 +26,12 @@ type Labeler interface {
 	RemoveLabel(labels map[string]string) error
 }
 
+// LabelReader reads the node labels and patches them within a caller context.
 type LabelReader interface {
 	// Labels returns the node labels whose key starts with prefix
 	Labels(ctx context.Context, prefix string) (map[string]string, error)
+	// AddLabelWithContext adds the given labels to the node using ctx
+	AddLabelWithContext(ctx context.Context, labels map[string]string) error
 	// RemoveLabelWithContext removes the given labels from the node using ctx
 	RemoveLabelWithContext(ctx context.Context, labels map[string]string) error
 }

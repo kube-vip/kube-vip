@@ -23,6 +23,10 @@ func (m *Manager) Labels(context.Context, string) (map[string]string, error) {
 	return nil, nil
 }
 
+func (m *Manager) AddLabelWithContext(context.Context, map[string]string) error {
+	return nil
+}
+
 func (m *Manager) RemoveLabelWithContext(context.Context, map[string]string) error {
 	return nil
 }
