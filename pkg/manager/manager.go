@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -502,7 +503,9 @@ func (sm *Manager) recoverNodeLabels(ctx context.Context) {
 const nodeLabelShutdownTimeout = 5 * time.Second
 
 // cleanupNodeLabels removes the labels of this instance in one bounded pass
-// after all Services and the control plane have stopped.
+// after all Services and the control plane have stopped. Only instances
+// running the control plane remove kube-vip.io/has-ip, which another kube-vip
+// deployment on this node may own.
 func (sm *Manager) cleanupNodeLabels() {
 	if sm.nodeLabelManager == nil {
 		return
@@ -510,7 +513,11 @@ func (sm *Manager) cleanupNodeLabels() {
 	ctx, cancel := context.WithTimeout(context.Background(), nodeLabelShutdownTimeout)
 	defer cancel()
 
-	if err := sm.nodeLabelManager.CleanUpLabels(ctx, kubevip.GetKeysForCleanup()); err != nil {
+	keys := slices.DeleteFunc(kubevip.GetKeysForCleanup(), func(key string) bool {
+		return (key == kubevip.HasIP && !sm.config.EnableControlPlane) ||
+			(key == kubevip.ServiceProvided && !sm.config.EnableServices)
+	})
+	if err := sm.nodeLabelManager.CleanUpLabels(ctx, keys); err != nil {
 		log.Error("unable to clean up node labels", "err", err)
 	}
 	if sm.config.EnableServices {
