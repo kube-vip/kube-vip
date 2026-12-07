@@ -2,6 +2,7 @@ package instance
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -148,5 +149,50 @@ func TestTransferLinkAttachmentOwnershipConcurrent(t *testing.T) {
 	wg.Wait()
 	if !target.vlanOwned.Load() {
 		t.Fatal("target did not receive VLAN ownership")
+	}
+}
+
+func TestFetchServiceAddressesSkipsEmptyAnnotationEntries(t *testing.T) {
+	tests := []struct {
+		name          string
+		annotation    string
+		wantAddresses []string
+		wantHostnames []string
+	}{
+		{
+			name:          "trailing comma",
+			annotation:    "192.168.1.10,",
+			wantAddresses: []string{"192.168.1.10"},
+		},
+		{
+			name:          "empty entry between addresses",
+			annotation:    "192.168.1.10, ,fd00::10",
+			wantAddresses: []string{"192.168.1.10", "fd00::10"},
+		},
+		{
+			name:          "hostname with trailing comma",
+			annotation:    "vip.example.com,",
+			wantHostnames: []string{"vip.example.com"},
+		},
+		{
+			name:       "empty annotation",
+			annotation: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{kubevip.LoadbalancerIPAnnotation: tt.annotation},
+			}}
+
+			addresses, hostnames := FetchServiceAddresses(svc)
+			if !slices.Equal(addresses, tt.wantAddresses) {
+				t.Errorf("addresses = %q, want %q", addresses, tt.wantAddresses)
+			}
+			if !slices.Equal(hostnames, tt.wantHostnames) {
+				t.Errorf("hostnames = %q, want %q", hostnames, tt.wantHostnames)
+			}
+		})
 	}
 }
