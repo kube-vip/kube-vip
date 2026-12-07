@@ -96,12 +96,14 @@ type Processor struct {
 	// final cleanup, so exiting never waits on the API per Service.
 	shuttingDown atomic.Bool
 
-	// nodeLabelMu protects nodeLabelClaims and is held by the stale label
-	// sweeps across their removal patch. nodeLabelClaims holds the node labels
-	// of the Services this process provides, keyed by instance UID. Lock order:
-	// Service lock before nodeLabelMu.
-	nodeLabelMu     sync.Mutex
-	nodeLabelClaims map[types.UID]map[string]string
+	// nodeLabelMu protects nodeLabelClaims and nodeLabelPatches and is never
+	// held across a node patch. nodeLabelClaims holds the node labels of the
+	// Services this process provides, keyed by instance UID. nodeLabelPatches
+	// maps a label key to a channel closed when its in-flight patch is done.
+	// Lock order: Service lock before nodeLabelMu.
+	nodeLabelMu      sync.Mutex
+	nodeLabelClaims  map[types.UID]map[string]string
+	nodeLabelPatches map[string]chan struct{}
 }
 
 // labelManager is the interface for the node label manager to add/remove labels

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,8 +22,8 @@ import (
 
 const nodeLabelReconcileInterval = 2 * time.Minute
 
-// nodeLabelPatchTimeout bounds a stale label removal patch. Services claiming
-// a label wait for that patch, so it must stay short.
+// nodeLabelPatchTimeout bounds a node label patch of the label sweeps. Owners
+// claiming one of its labels wait for that patch, so it must stay short.
 const nodeLabelPatchTimeout = 5 * time.Second
 
 // RunNodeLabelReconcile periodically removes stale service-provided labels from
@@ -74,7 +76,7 @@ func (p *Processor) RemoveStaleNodeLabels(ctx context.Context, nodeLabels node.L
 			stale[key] = value
 		}
 	}
-	return p.removeUnclaimedNodeLabels(ctx, nodeLabels, stale)
+	return p.removeUnclaimedNodeLabels(ctx, stale, boundedNodeLabelRemoval(nodeLabels))
 }
 
 // loadBalancerServiceSelector limits Service lists to LoadBalancers, the only
@@ -101,23 +103,35 @@ func (p *Processor) listServices(ctx context.Context) (map[types.NamespacedName]
 	return services, nil
 }
 
-// claimNodeLabels records labels as provided by the Service instance uid.
-// The caller must hold the Service lock for uid.
-func (p *Processor) claimNodeLabels(uid types.UID, labels map[string]string) {
+// claimNodeLabels records labels as provided by owner. It waits until no patch
+// of these labels is in flight, and marks them as in flight until the returned
+// function is called, which the caller does once its AddLabel patch is done.
+// The caller must hold the Service lock when owner is a Service instance UID.
+func (p *Processor) claimNodeLabels(ctx context.Context, owner types.UID, labels map[string]string) (func(), error) {
 	p.nodeLabelMu.Lock()
 	defer p.nodeLabelMu.Unlock()
+	for {
+		waited, err := p.waitForNodeLabelPatchesLocked(ctx, labels)
+		if err != nil {
+			return nil, err
+		}
+		if !waited {
+			break
+		}
+	}
 	if p.nodeLabelClaims == nil {
 		p.nodeLabelClaims = make(map[types.UID]map[string]string)
 	}
-	p.nodeLabelClaims[uid] = labels
+	p.nodeLabelClaims[owner] = labels
+	return p.markNodeLabelPatchLocked(labels), nil
 }
 
-// releaseNodeLabels drops the labels claimed by the Service instance uid. The
-// caller must hold the Service lock for uid.
-func (p *Processor) releaseNodeLabels(uid types.UID) {
+// releaseNodeLabels drops the labels claimed by owner. The caller must hold
+// the Service lock when owner is a Service instance UID.
+func (p *Processor) releaseNodeLabels(owner types.UID) {
 	p.nodeLabelMu.Lock()
 	defer p.nodeLabelMu.Unlock()
-	delete(p.nodeLabelClaims, uid)
+	delete(p.nodeLabelClaims, owner)
 }
 
 func (p *Processor) dropClaimedNodeLabels(labels map[string]string) {
@@ -134,23 +148,87 @@ func (p *Processor) dropClaimedNodeLabelsLocked(labels map[string]string) {
 	}
 }
 
-// removeUnclaimedNodeLabels removes the labels no Service of this process
-// claims. Claims are checked again while holding nodeLabelMu across the
-// patch, so a Service claiming its label meanwhile either keeps it or adds it
-// again once the patch is done.
-func (p *Processor) removeUnclaimedNodeLabels(ctx context.Context, nodeLabels node.LabelReader, labels map[string]string) error {
-	if len(labels) == 0 {
-		return nil
+// waitForNodeLabelPatchesLocked waits for an in-flight patch of any of labels
+// and reports whether it waited. The caller holds nodeLabelMu; it is released
+// while waiting and held again on return.
+func (p *Processor) waitForNodeLabelPatchesLocked(ctx context.Context, labels map[string]string) (bool, error) {
+	var inFlight chan struct{}
+	for key := range labels {
+		if inFlight = p.nodeLabelPatches[key]; inFlight != nil {
+			break
+		}
 	}
+	if inFlight == nil {
+		return false, nil
+	}
+	p.nodeLabelMu.Unlock()
+	defer p.nodeLabelMu.Lock()
+	select {
+	case <-inFlight:
+		return true, nil
+	case <-ctx.Done():
+		return true, ctx.Err()
+	}
+}
+
+// markNodeLabelPatchLocked marks a patch of labels as in flight until the
+// returned function is called. The caller holds nodeLabelMu.
+func (p *Processor) markNodeLabelPatchLocked(labels map[string]string) func() {
+	if p.nodeLabelPatches == nil {
+		p.nodeLabelPatches = make(map[string]chan struct{})
+	}
+	inFlight := make(chan struct{})
+	keys := slices.Collect(maps.Keys(labels))
+	for _, key := range keys {
+		p.nodeLabelPatches[key] = inFlight
+	}
+	return func() {
+		p.nodeLabelMu.Lock()
+		defer p.nodeLabelMu.Unlock()
+		for _, key := range keys {
+			if p.nodeLabelPatches[key] == inFlight {
+				delete(p.nodeLabelPatches, key)
+			}
+		}
+		close(inFlight)
+	}
+}
+
+// removeUnclaimedNodeLabels removes with remove the labels no owner claims.
+// It waits for in-flight patches of these labels and marks its own removal as
+// in flight, so an owner claiming a label meanwhile adds it again afterwards.
+func (p *Processor) removeUnclaimedNodeLabels(ctx context.Context, labels map[string]string,
+	remove func(context.Context, map[string]string) error) error {
+	labels = maps.Clone(labels)
 	p.nodeLabelMu.Lock()
-	defer p.nodeLabelMu.Unlock()
-	p.dropClaimedNodeLabelsLocked(labels)
-	if len(labels) == 0 {
-		return nil
+	for {
+		p.dropClaimedNodeLabelsLocked(labels)
+		if len(labels) == 0 {
+			p.nodeLabelMu.Unlock()
+			return nil
+		}
+		waited, err := p.waitForNodeLabelPatchesLocked(ctx, labels)
+		if err != nil {
+			p.nodeLabelMu.Unlock()
+			return err
+		}
+		if !waited {
+			break
+		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, nodeLabelPatchTimeout)
-	defer cancel()
-	return nodeLabels.RemoveLabelWithContext(ctx, labels)
+	done := p.markNodeLabelPatchLocked(labels)
+	p.nodeLabelMu.Unlock()
+	defer done()
+	return remove(ctx, labels)
+}
+
+// boundedNodeLabelRemoval removes labels within nodeLabelPatchTimeout.
+func boundedNodeLabelRemoval(nodeLabels node.LabelReader) func(context.Context, map[string]string) error {
+	return func(ctx context.Context, labels map[string]string) error {
+		ctx, cancel := context.WithTimeout(ctx, nodeLabelPatchTimeout)
+		defer cancel()
+		return nodeLabels.RemoveLabelWithContext(ctx, labels)
+	}
 }
 
 func (p *Processor) isStaleServiceLabel(services map[types.NamespacedName]*v1.Service, namespace, name string) bool {
@@ -211,7 +289,7 @@ func (p *Processor) RecoverNodeLabels(ctx context.Context, nodeLabels node.Label
 	}
 	if len(stale) > 0 {
 		log.Info("removing node labels left by a previous kube-vip process", "labels", stale)
-		if err := p.removeUnclaimedNodeLabels(ctx, nodeLabels, stale); err != nil {
+		if err := p.removeUnclaimedNodeLabels(ctx, stale, boundedNodeLabelRemoval(nodeLabels)); err != nil {
 			errs = append(errs, err)
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/instance"
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
+	"github.com/kube-vip/kube-vip/pkg/node"
 	"github.com/kube-vip/kube-vip/pkg/servicecontext"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -22,10 +23,11 @@ import (
 )
 
 type testLabeler struct {
-	addErr    error
-	addErrors []error
-	addCalls  int
-	removeErr error
+	addErr      error
+	addErrors   []error
+	addCalls    int
+	removeErr   error
+	removeCalls int
 }
 
 func TestServiceSnapshotsAreDetached(t *testing.T) {
@@ -61,6 +63,7 @@ func (l *testLabeler) AddLabel(map[string]string) error {
 }
 
 func (l *testLabeler) RemoveLabel(map[string]string) error {
+	l.removeCalls++
 	return l.removeErr
 }
 
@@ -1013,6 +1016,70 @@ func TestDeleteServiceSkipsLabelRemovalDuringShutdown(t *testing.T) {
 	if got := processor.findServiceInstance(service); got != nil {
 		t.Fatal("shutdown teardown kept the Service instance tracked")
 	}
+}
+
+func TestDeleteServiceKeepsLabelOfRecreatedService(t *testing.T) {
+	newProcessor := func(labels node.Labeler) (*Processor, *v1.Service, *v1.Service) {
+		deleted := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "deleted", Name: "service-a", Namespace: "default"}}
+		recreated := deleted.DeepCopy()
+		recreated.UID = "recreated"
+		processor := &Processor{
+			serviceLock: newTestServiceLocks(),
+			config:      &kubevip.Config{},
+			ServiceInstances: []*instance.Instance{
+				{ServiceUID: deleted.UID, ServiceSnapshot: deleted, LabelAdded: true},
+			},
+			nodeLabelManager: labels,
+		}
+		initializeTestElectionCoordinators(processor)
+		return processor, deleted, recreated
+	}
+
+	t.Run("label claimed before the removal is kept", func(t *testing.T) {
+		labels := &testLabeler{}
+		processor, deleted, recreated := newProcessor(labels)
+		claimTestNodeLabels(t, processor, recreated.UID, generateLabelsFromService(recreated))
+
+		if err := processor.deleteService(context.Background(), deleted.UID, nil); err != nil {
+			t.Fatalf("deleteService() error = %v", err)
+		}
+		if labels.removeCalls != 0 {
+			t.Fatalf("label removals = %d, want 0 while the recreated Service claims the label", labels.removeCalls)
+		}
+	})
+
+	t.Run("claim waits for an in-flight removal", func(t *testing.T) {
+		labels := &blockingLabeler{removing: make(chan struct{}), release: make(chan struct{})}
+		processor, deleted, recreated := newProcessor(labels)
+		removed := make(chan error, 1)
+		go func() { removed <- processor.deleteService(context.Background(), deleted.UID, nil) }()
+		select {
+		case <-labels.removing:
+		case <-time.After(time.Second):
+			t.Fatal("deleteService() did not remove the label of the deleted Service")
+		}
+
+		claimed := make(chan struct{})
+		go func() {
+			claimTestNodeLabels(t, processor, recreated.UID, generateLabelsFromService(recreated))
+			close(claimed)
+		}()
+		select {
+		case <-claimed:
+			t.Fatal("recreated Service claimed its label during the removal of the deleted Service")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(labels.release)
+		select {
+		case <-claimed:
+		case <-time.After(time.Second):
+			t.Fatal("label claim stayed blocked after the removal completed")
+		}
+		if err := <-removed; err == nil {
+			t.Fatal("deleteService() error = nil, want label removal error")
+		}
+	})
 }
 
 func TestDeleteServiceInstanceDoesNotDeleteReplacement(t *testing.T) {

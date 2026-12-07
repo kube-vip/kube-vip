@@ -165,7 +165,7 @@ func TestRemoveStaleNodeLabels(t *testing.T) {
 	}}
 	api := &nodeLabelTestAPI{labels: labels, services: services}
 	processor, labelManager := newNodeLabelTestProcessor(t, api)
-	processor.claimNodeLabels(active.UID, generateLabelsFromService(active))
+	claimTestNodeLabels(t, processor, active.UID, generateLabelsFromService(active))
 
 	if err := processor.RemoveStaleNodeLabels(context.Background(), labelManager); err != nil {
 		t.Fatalf("RemoveStaleNodeLabels() error = %v", err)
@@ -250,7 +250,7 @@ func TestStaleNodeLabelSweepRespectsClaims(t *testing.T) {
 		api := newAPI()
 		processor, labelManager := newNodeLabelTestProcessor(t, api)
 		api.onList = func() {
-			processor.claimNodeLabels(activating.UID, generateLabelsFromService(activating))
+			claimTestNodeLabels(t, processor, activating.UID, generateLabelsFromService(activating))
 		}
 
 		if err := processor.RemoveStaleNodeLabels(context.Background(), labelManager); err != nil {
@@ -286,7 +286,7 @@ func TestStaleNodeLabelSweepRespectsClaims(t *testing.T) {
 
 		claimed := make(chan struct{})
 		go func() {
-			processor.claimNodeLabels(activating.UID, generateLabelsFromService(activating))
+			claimTestNodeLabels(t, processor, activating.UID, generateLabelsFromService(activating))
 			close(claimed)
 		}()
 		select {
@@ -312,6 +312,18 @@ func nodeLabelClaimed(p *Processor, uid types.UID) bool {
 	defer p.nodeLabelMu.Unlock()
 	_, claimed := p.nodeLabelClaims[uid]
 	return claimed
+}
+
+// claimTestNodeLabels claims labels for owner as if its AddLabel patch was
+// already done.
+func claimTestNodeLabels(t *testing.T, p *Processor, owner types.UID, labels map[string]string) {
+	t.Helper()
+	added, err := p.claimNodeLabels(context.Background(), owner, labels)
+	if err != nil {
+		t.Errorf("claimNodeLabels() error = %v", err)
+		return
+	}
+	added()
 }
 
 func TestNodeLabelClaimFollowsServiceLifecycle(t *testing.T) {

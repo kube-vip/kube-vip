@@ -408,10 +408,15 @@ func (p *Processor) configureService(ctx context.Context, svcCtx *servicecontext
 	}
 
 	labels := generateLabelsFromService(svc)
-	// Claim the label before adding it, so a concurrent stale label sweep
-	// either keeps it or completes its removal before the label is added.
-	p.claimNodeLabels(inst.UID(), labels)
-	if err := p.nodeLabelManager.AddLabel(labels); err != nil {
+	// Claim the label before adding it, so neither a stale label sweep nor the
+	// teardown of a replaced Service with the same name removes it.
+	added, err := p.claimNodeLabels(ctx, inst.UID(), labels)
+	if err != nil {
+		return err
+	}
+	err = p.nodeLabelManager.AddLabel(labels)
+	added()
+	if err != nil {
 		p.releaseNodeLabels(inst.UID())
 		return fmt.Errorf("error adding label to node: %w", err)
 	}
@@ -585,7 +590,8 @@ func (p *Processor) releaseServiceDatapath(ctx context.Context, serviceInstance 
 // hold the Service lock for serviceInstance.UID().
 //
 // The node label is removed after the datapath, so an unreachable API server
-// cannot keep the VIP on this node.
+// cannot keep the VIP on this node. A label claimed meanwhile by a recreated
+// Service with the same name is kept.
 func (p *Processor) deleteCurrentService(ctx context.Context, serviceInstance *instance.Instance) error {
 	removed, err := p.releaseServiceDatapath(ctx, serviceInstance)
 	if err != nil || !removed {
@@ -599,7 +605,9 @@ func (p *Processor) deleteCurrentService(ctx context.Context, serviceInstance *i
 			return nil
 		}
 		labels := generateLabelsFromService(serviceInstance.ServiceSnapshot)
-		if err := p.nodeLabelManager.RemoveLabel(labels); err != nil {
+		if err := p.removeUnclaimedNodeLabels(ctx, labels, func(_ context.Context, labels map[string]string) error {
+			return p.nodeLabelManager.RemoveLabel(labels)
+		}); err != nil {
 			return fmt.Errorf("error removing label from node: %w", err)
 		}
 	}
