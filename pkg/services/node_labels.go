@@ -26,10 +26,10 @@ const nodeLabelReconcileInterval = 2 * time.Minute
 // claiming one of its labels wait for that patch, so it must stay short.
 const nodeLabelPatchTimeout = 5 * time.Second
 
-// RunNodeLabelReconcile periodically removes stale service-provided labels from
-// this node until ctx ends.
+// RunNodeLabelReconcile periodically removes the stale node labels of this
+// process until ctx ends.
 func (p *Processor) RunNodeLabelReconcile(ctx context.Context, nodeLabels node.LabelReader) {
-	if p == nil || p.config == nil || !p.config.EnableNodeLabeling || nodeLabels == nil || p.clientSet == nil {
+	if !p.reconcilesNodeLabels() || nodeLabels == nil {
 		return
 	}
 	ticker := time.NewTicker(nodeLabelReconcileInterval)
@@ -40,43 +40,60 @@ func (p *Processor) RunNodeLabelReconcile(ctx context.Context, nodeLabels node.L
 			return
 		case <-ticker.C:
 			if err := p.RemoveStaleNodeLabels(ctx, nodeLabels); err != nil {
-				log.Warn("[service] removing stale node labels", "err", err)
+				log.Warn("removing stale node labels", "err", err)
 			}
 		}
 	}
 }
 
-// RemoveStaleNodeLabels removes the service-provided labels from this node whose
-// Service this process does not provide, preserving labels handled by another
-// kube-vip deployment on the same node.
+func (p *Processor) reconcilesNodeLabels() bool {
+	return p != nil && p.config != nil && p.config.EnableNodeLabeling && p.clientSet != nil &&
+		(p.config.EnableServices || p.config.EnableControlPlane)
+}
+
+// RemoveStaleNodeLabels removes the node labels of this process that nothing
+// claims: service-provided labels of Services this process does not provide,
+// preserving labels handled by another kube-vip deployment on the same node,
+// and kube-vip.io/has-ip while the control plane of this process does not lead.
 func (p *Processor) RemoveStaleNodeLabels(ctx context.Context, nodeLabels node.LabelReader) error {
-	if p == nil || p.config == nil || !p.config.EnableNodeLabeling || nodeLabels == nil || p.clientSet == nil {
+	if !p.reconcilesNodeLabels() || nodeLabels == nil {
 		return nil
 	}
-	prefix := kubevip.ServiceProvided + "/"
-	labels, err := nodeLabels.Labels(ctx, prefix)
+	labels, err := nodeLabels.Labels(ctx, "")
 	if err != nil {
 		return err
 	}
-	p.dropClaimedNodeLabels(labels)
-	if len(labels) == 0 {
-		return nil
-	}
-	services, err := p.listServices(ctx)
-	if err != nil {
-		return fmt.Errorf("list Services for stale node labels: %w", err)
-	}
-	stale := map[string]string{}
+	prefix := kubevip.ServiceProvided + "/"
+	candidates := map[string]string{}
 	for key, value := range labels {
+		if (p.config.EnableServices && strings.HasPrefix(key, prefix)) || (p.config.EnableControlPlane && key == kubevip.HasIP) {
+			candidates[key] = value
+		}
+	}
+	p.dropClaimedNodeLabels(candidates)
+
+	stale := map[string]string{}
+	var services map[types.NamespacedName]*v1.Service
+	var listErr error
+	for key, value := range candidates {
+		if key == kubevip.HasIP {
+			stale[key] = value
+			continue
+		}
 		name, namespace, ok := strings.Cut(strings.TrimPrefix(key, prefix), ".")
 		if !ok || name == "" || namespace == "" {
 			continue
 		}
-		if p.isStaleServiceLabel(services, namespace, name) {
+		if services == nil && listErr == nil {
+			if services, listErr = p.listServices(ctx); listErr != nil {
+				listErr = fmt.Errorf("list Services for stale node labels: %w", listErr)
+			}
+		}
+		if listErr == nil && p.isStaleServiceLabel(services, namespace, name) {
 			stale[key] = value
 		}
 	}
-	return p.removeUnclaimedNodeLabels(ctx, stale, boundedNodeLabelRemoval(nodeLabels))
+	return errors.Join(listErr, p.removeUnclaimedNodeLabels(ctx, stale, boundedNodeLabelRemoval(nodeLabels)))
 }
 
 // loadBalancerServiceSelector limits Service lists to LoadBalancers, the only
@@ -231,6 +248,38 @@ func boundedNodeLabelRemoval(nodeLabels node.LabelReader) func(context.Context, 
 	}
 }
 
+// controlPlaneLabelOwner owns the claim of the control-plane node label.
+const controlPlaneLabelOwner = types.UID("kube-vip.io/control-plane")
+
+// ControlPlaneNodeLabeler returns the node labeler of the control plane. Its
+// labels are claimed while the control plane leads, so the node label
+// reconcile keeps them until they are released.
+func (p *Processor) ControlPlaneNodeLabeler() node.Labeler {
+	return &controlPlaneNodeLabeler{processor: p}
+}
+
+type controlPlaneNodeLabeler struct {
+	processor *Processor
+}
+
+// AddLabel keeps the claim when the patch fails, as the control plane leads.
+func (l *controlPlaneNodeLabeler) AddLabel(labels map[string]string) error {
+	added, err := l.processor.claimNodeLabels(context.Background(), controlPlaneLabelOwner, labels)
+	if err != nil {
+		return err
+	}
+	defer added()
+	return l.processor.nodeLabelManager.AddLabel(labels)
+}
+
+func (l *controlPlaneNodeLabeler) RemoveLabel(labels map[string]string) error {
+	l.processor.releaseNodeLabels(controlPlaneLabelOwner)
+	return l.processor.removeUnclaimedNodeLabels(context.Background(), labels,
+		func(_ context.Context, labels map[string]string) error {
+			return l.processor.nodeLabelManager.RemoveLabel(labels)
+		})
+}
+
 func (p *Processor) isStaleServiceLabel(services map[types.NamespacedName]*v1.Service, namespace, name string) bool {
 	if p.config.ServiceNamespace != v1.NamespaceAll && namespace != p.config.ServiceNamespace {
 		return false
@@ -259,20 +308,21 @@ func (p *Processor) RecoverNodeLabels(ctx context.Context, nodeLabels node.Label
 		return err
 	}
 	var services map[types.NamespacedName]*v1.Service
+	var errs []error
 	if p.config.EnableServices {
+		// Without the Services, only the control-plane label is checked.
 		if services, err = p.listServices(ctx); err != nil {
-			return fmt.Errorf("list Services for node label recovery: %w", err)
+			errs = append(errs, fmt.Errorf("list Services for node label recovery: %w", err))
 		}
 	}
 	prefix := kubevip.ServiceProvided + "/"
 	holders := make(map[string]string)
 	stale := map[string]string{}
-	var errs []error
 	for key, value := range labels {
 		var retain bool
 		var err error
 		switch {
-		case p.config.EnableServices && strings.HasPrefix(key, prefix):
+		case services != nil && strings.HasPrefix(key, prefix):
 			retain, err = p.serviceLabelRetained(ctx, strings.TrimPrefix(key, prefix), services, holders)
 		case p.config.EnableControlPlane && key == kubevip.HasIP:
 			retain, err = p.controlPlaneLabelRetained(ctx, holders)

@@ -345,7 +345,7 @@ func (sm *Manager) startMode(ctx context.Context) error {
 
 	w := worker.New(sm.arpMgr, sm.intfMgr, sm.config, &sm.closing, sm.Kill,
 		sm.svcProcessor, &sm.mutex, sm.clientSet, sm.bgpServer, sm.electionMgr,
-		sm.leaseMgr, sm.routeMgr, sm.nodeLabelManager)
+		sm.leaseMgr, sm.routeMgr, sm.svcProcessor.ControlPlaneNodeLabeler())
 	if sm.modeWorker != nil {
 		w = sm.modeWorker()
 	}
@@ -417,6 +417,9 @@ func (sm *Manager) startMode(ctx context.Context) error {
 		}
 	}
 	sm.recoverNodeLabels(modeCtx)
+	wg.Go(func() {
+		sm.svcProcessor.RunNodeLabelReconcile(modeCtx, sm.nodeLabelManager)
+	})
 
 	if sm.config.EnableControlPlane {
 		wg.Go(func() {
@@ -448,10 +451,6 @@ func (sm *Manager) startMode(ctx context.Context) error {
 			}
 		}
 		w.ConfigureServices()
-
-		wg.Go(func() {
-			sm.svcProcessor.RunNodeLabelReconcile(modeCtx, sm.nodeLabelManager)
-		})
 
 		for {
 			select {

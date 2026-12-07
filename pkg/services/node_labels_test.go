@@ -31,11 +31,13 @@ type nodeLabelTestAPI struct {
 	labels   map[string]string
 	services []*v1.Service
 	leases   map[string]string // "<namespace>/<name>" to holder
+	failList bool
 	onList   func()
 	onPatch  func()
 
-	mu      sync.Mutex
-	patches [][]string
+	mu        sync.Mutex
+	patches   [][]string
+	additions []map[string]string
 }
 
 func (api *nodeLabelTestAPI) serve(t *testing.T) *kubernetes.Clientset {
@@ -47,16 +49,25 @@ func (api *nodeLabelTestAPI) serve(t *testing.T) *kubernetes.Clientset {
 		leaseKey, isLease := strings.CutPrefix(request.URL.Path, "/apis/coordination.k8s.io/v1/namespaces/")
 		switch {
 		case request.URL.Path == "/api/v1/nodes/node-a" && request.Method == http.MethodPatch:
-			removed := removedNodeLabels(t, request)
+			added, removed := nodeLabelPatch(t, request)
 			if api.onPatch != nil {
 				api.onPatch()
 			}
 			api.mu.Lock()
-			api.patches = append(api.patches, removed)
+			if len(removed) > 0 {
+				api.patches = append(api.patches, removed)
+			}
+			if len(added) > 0 {
+				api.additions = append(api.additions, added)
+			}
 			api.mu.Unlock()
 			body = node
 		case request.URL.Path == "/api/v1/nodes/node-a":
 			body = node
+		case request.URL.Path == "/api/v1/namespaces/default/services" && api.failList:
+			writer.WriteHeader(http.StatusInternalServerError)
+			body = &metav1.Status{TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+				Status: metav1.StatusFailure, Reason: metav1.StatusReasonInternalError, Code: http.StatusInternalServerError}
 		case request.URL.Path == "/api/v1/namespaces/default/services":
 			if api.onList != nil {
 				api.onList()
@@ -121,7 +132,8 @@ func newNodeLabelTestProcessor(t *testing.T, api *nodeLabelTestAPI) (*Processor,
 	labelManager := labeler.NewManager("node-a", clientSet)
 	return &Processor{
 		config: &kubevip.Config{
-			NodeName: "node-a", EnableNodeLabeling: true, ServiceNamespace: "default", LoadBalancerClassName: "kube-vip",
+			NodeName: "node-a", EnableNodeLabeling: true, EnableServices: true, ServiceNamespace: "default",
+			LoadBalancerClassName: "kube-vip",
 		},
 		lbClassFilter:    lbClassFilter,
 		serviceLock:      newTestServiceLocks(),
@@ -216,9 +228,67 @@ func TestRecoverNodeLabels(t *testing.T) {
 	}
 }
 
-// removedNodeLabels decodes a node label merge patch and returns the keys it
-// removes.
-func removedNodeLabels(t *testing.T, request *http.Request) []string {
+func TestRecoverNodeLabelsChecksControlPlaneLabelWhenServiceListFails(t *testing.T) {
+	api := &nodeLabelTestAPI{
+		labels: map[string]string{
+			testServiceLabelPrefix + "deleted.default": "192.0.2.1",
+			kubevip.HasIP: "192.0.2.2",
+		},
+		leases:   map[string]string{"kube-system/plndr-cp-lock": "node-b"},
+		failList: true,
+	}
+	processor, labelManager := newNodeLabelTestProcessor(t, api)
+	processor.config.EnableControlPlane = true
+	processor.config.EnableLeaderElection = true
+	processor.config.LeaseName = "kube-system/plndr-cp-lock"
+
+	if err := processor.RecoverNodeLabels(context.Background(), labelManager); err == nil {
+		t.Fatal("RecoverNodeLabels() error = nil, want the Service list error")
+	}
+	want := [][]string{{kubevip.HasIP}}
+	if got := api.removalPatches(); !slices.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Fatalf("removal patches = %v, want %v", got, want)
+	}
+}
+
+func TestRemoveStaleControlPlaneNodeLabel(t *testing.T) {
+	hasIP := map[string]string{kubevip.HasIP: "192.0.2.1"}
+	for _, tc := range []struct {
+		name    string
+		leading bool
+		want    [][]string
+	}{
+		{name: "label is removed while the control plane does not lead", want: [][]string{{kubevip.HasIP}}},
+		{name: "label is kept while the control plane leads", leading: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &nodeLabelTestAPI{labels: map[string]string{
+				kubevip.HasIP: "192.0.2.1",
+				testServiceLabelPrefix + "deleted.default": "192.0.2.2",
+			}}
+			processor, labelManager := newNodeLabelTestProcessor(t, api)
+			processor.config.EnableServices = false
+			processor.config.EnableControlPlane = true
+			api.onList = func() { t.Error("listed Services although this instance does not provide them") }
+			if tc.leading {
+				if err := processor.ControlPlaneNodeLabeler().AddLabel(hasIP); err != nil {
+					t.Fatalf("AddLabel() error = %v", err)
+				}
+			}
+
+			if err := processor.RemoveStaleNodeLabels(context.Background(), labelManager); err != nil {
+				t.Fatalf("RemoveStaleNodeLabels() error = %v", err)
+			}
+			if got := api.removalPatches(); !slices.EqualFunc(got, tc.want, slices.Equal[[]string]) {
+				t.Fatalf("removal patches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// nodeLabelPatch decodes a node label merge patch and returns the labels it
+// adds and the keys it removes.
+func nodeLabelPatch(t *testing.T, request *http.Request) (map[string]string, []string) {
 	t.Helper()
 	var patch struct {
 		Metadata struct {
@@ -228,13 +298,16 @@ func removedNodeLabels(t *testing.T, request *http.Request) []string {
 	if err := json.NewDecoder(request.Body).Decode(&patch); err != nil {
 		t.Errorf("decode node patch: %v", err)
 	}
+	added := map[string]string{}
 	var removed []string
 	for key, value := range patch.Metadata.Labels {
 		if value == nil {
 			removed = append(removed, key)
+			continue
 		}
+		added[key] = *value
 	}
-	return removed
+	return added, removed
 }
 
 func TestStaleNodeLabelSweepRespectsClaims(t *testing.T) {
