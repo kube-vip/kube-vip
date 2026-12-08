@@ -1,6 +1,12 @@
 package services
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/kube-vip/kube-vip/pkg/kubevip"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 func Test_getSameFamilyCidr(t *testing.T) {
 	type args struct {
@@ -62,6 +68,34 @@ func Test_detectAPIServerEnabled(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := detectAPIServerEnabled(tt.value); got != tt.want {
 				t.Errorf("detectAPIServerEnabled(%q) = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUsesInternalEgress(t *testing.T) {
+	tests := []struct {
+		name               string
+		egressWithNftables bool
+		internal           string
+		want               bool
+	}{
+		{name: "nftables egress, annotation unset", egressWithNftables: true, want: true},
+		{name: "nftables egress, internal false", egressWithNftables: true, internal: "false", want: true},
+		{name: "iptables egress, annotation unset"},
+		{name: "iptables egress, internal true", internal: "true", want: true},
+		{name: "iptables egress, internal false", internal: "false"},
+		{name: "iptables egress, internal False", internal: "False"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Processor{config: &kubevip.Config{EgressWithNftables: tt.egressWithNftables}}
+			svc := &v1.Service{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{kubevip.Egress: "true"}}}
+			if tt.internal != "" {
+				svc.Annotations[kubevip.EgressInternal] = tt.internal
+			}
+			if got := p.usesInternalEgress(svc); got != tt.want {
+				t.Errorf("usesInternalEgress() = %v, want %v", got, tt.want)
 			}
 		})
 	}

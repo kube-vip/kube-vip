@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Treat `kube-vip.io/egress-internal: "false"` as disabled instead of selecting the internal nftables egress implementation when `egressWithNftables` is off.
 - Return a nonzero exit status from `kube-vip kubeadm init` when configuration or manifest generation fails, and keep the help text out of stdout so it is not written into the static Pod manifest. Fixes #1899.
 - Treat a kubeconfig path that cannot be stat'ed (permission denied, a parent that is not a directory) as missing instead of panicking with a nil pointer dereference when choosing the Kubernetes client configuration. Fixes #1901.
 - Start per-Service leader election for opted-in endpointless Cluster Services even when no endpoint object exists. Refs #1886.
