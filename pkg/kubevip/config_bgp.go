@@ -217,6 +217,11 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 		if len(peer) == 6 {
 			peer = append(peer[:5], splitBGPPeerOptions(peer[5])...)
 		}
+		// More fields than <BFD options> means an option held a colon outside of square
+		// brackets, such as an IPv6 address written without them. Its value would be cut short.
+		if len(peer) > 7 {
+			return nil, fmt.Errorf("BGP Peer has too many fields; an IPv6 address in the options must be enclosed in square brackets (e.g. mpbgp_ipv6=[fd00::1]) [%s]", strings.Join(peer[5:], ":"))
+		}
 		if len(peer) < 2 && !isUnnumberedPeer {
 			return nil, fmt.Errorf("mandatory peering params <host>:<AS> incomplete")
 		}
@@ -288,9 +293,12 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 					// in square brackets, like the address of the peer
 					if mpbgpIPv6 != "" {
 						if !strings.HasPrefix(mpbgpIPv6, "[") || !strings.HasSuffix(mpbgpIPv6, "]") {
-							return nil, fmt.Errorf("mpbgp_ipv6 address must be enclosed in square brackets (e.g. mpbgp_ipv6=[fd00::1]) [%s]", mpbgpIPv6)
+							return nil, fmt.Errorf("mpbgp_ipv6 address must be enclosed in square brackets (e.g. mpbgp_ipv6=[fd00::1]) [%s]", strings.Join(peer[5:], ":"))
 						}
 						mpbgpIPv6 = mpbgpIPv6[1 : len(mpbgpIPv6)-1]
+						if mpbgpIPv6 == "" {
+							return nil, fmt.Errorf("mpbgp_ipv6 address in square brackets is empty [%s]", strings.Join(peer[5:], ":"))
+						}
 					}
 				default:
 					return nil, fmt.Errorf("peer configuration parameter '%s' is not supported", c[0])

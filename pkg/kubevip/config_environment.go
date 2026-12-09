@@ -906,6 +906,10 @@ func ParseEnvironment(c *Config) error {
 			*destination = value
 		}
 	}
+	// Like the per-peer option in bgp_peers, the fixed IPv6 address may be enclosed in square brackets
+	if value, ok := os.LookupEnv(mpbgpIPv6); ok && strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+		c.BGPConfig.MpbgpIPv6 = value[1 : len(value)-1]
+	}
 	if value, ok := os.LookupEnv(instanceName); ok && value != "" {
 		c.InstanceName = value
 	} else if value, ok := os.LookupEnv(strings.ToUpper(instanceName)); ok {

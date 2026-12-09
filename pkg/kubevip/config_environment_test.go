@@ -121,3 +121,28 @@ func TestParseEnvironmentControlPlaneHealthCheckClientCertificate(t *testing.T) 
 		t.Fatalf("ClientKeyPath = %q", config.ControlPlaneHealthCheck.ClientKeyPath)
 	}
 }
+
+func TestParseEnvironmentMpbgpIPv6(t *testing.T) {
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{name: "without square brackets", value: "fd00::1", want: "fd00::1"},
+		{name: "in square brackets", value: "[fd00::1]", want: "fd00::1"},
+		{name: "empty", value: "", want: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(mpbgpIPv6, tc.value)
+			c := &Config{}
+			if err := ParseEnvironment(c); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if c.BGPConfig.MpbgpIPv6 != tc.want {
+				t.Fatalf("MpbgpIPv6 = %q, want %q", c.BGPConfig.MpbgpIPv6, tc.want)
+			}
+		})
+	}
+}
