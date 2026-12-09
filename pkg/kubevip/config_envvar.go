@@ -4,7 +4,8 @@ package kubevip
 const (
 
 	// vipArp - defines if the arp broadcast should be enabled
-	vipArp = "vip_arp"
+	vipArp                  = "vip_arp"
+	svcARPConflictDetection = "svc_arpConflictDetection"
 
 	// vip_arpRate - defines the rate of gARP broadcasts
 	vipArpRate = "vip_arpRate"
