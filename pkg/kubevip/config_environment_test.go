@@ -124,20 +124,32 @@ func TestParseEnvironmentControlPlaneHealthCheckClientCertificate(t *testing.T) 
 
 func TestParseEnvironmentMpbgpIPv6(t *testing.T) {
 	cases := []struct {
-		name  string
-		value string
-		want  string
+		name    string
+		value   string
+		want    string
+		wantErr bool
 	}{
 		{name: "without square brackets", value: "fd00::1", want: "fd00::1"},
 		{name: "in square brackets", value: "[fd00::1]", want: "fd00::1"},
 		{name: "empty", value: "", want: ""},
+		{name: "empty square brackets", value: "[]", want: ""},
+		{name: "unclosed square bracket", value: "[fd00::1", wantErr: true},
+		{name: "doubled square brackets", value: "[[fd00::1]]", wantErr: true},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(mpbgpIPv6, tc.value)
-			c := &Config{}
-			if err := ParseEnvironment(c); err != nil {
+			// An explicitly set variable replaces a value from the configuration file
+			c := &Config{BGPConfig: BGPConfig{MpbgpIPv6: "fd00::99"}}
+			err := ParseEnvironment(c)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got MpbgpIPv6 = %q", c.BGPConfig.MpbgpIPv6)
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if c.BGPConfig.MpbgpIPv6 != tc.want {

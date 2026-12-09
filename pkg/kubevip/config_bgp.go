@@ -292,10 +292,13 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 					// The address holds the separator of the fields, so it has to be enclosed
 					// in square brackets, like the address of the peer
 					if mpbgpIPv6 != "" {
-						if !strings.HasPrefix(mpbgpIPv6, "[") || !strings.HasSuffix(mpbgpIPv6, "]") {
+						if !strings.HasPrefix(mpbgpIPv6, "[") {
 							return nil, fmt.Errorf("mpbgp_ipv6 address must be enclosed in square brackets (e.g. mpbgp_ipv6=[fd00::1]) [%s]", strings.Join(peer[5:], ":"))
 						}
-						mpbgpIPv6 = mpbgpIPv6[1 : len(mpbgpIPv6)-1]
+						mpbgpIPv6, err = trimIPv6Brackets(mpbgpIPv6)
+						if err != nil {
+							return nil, fmt.Errorf("mpbgp_ipv6: %w [%s]", err, strings.Join(peer[5:], ":"))
+						}
 						if mpbgpIPv6 == "" {
 							return nil, fmt.Errorf("mpbgp_ipv6 address in square brackets is empty [%s]", strings.Join(peer[5:], ":"))
 						}
@@ -364,6 +367,23 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 		bgpPeers = append(bgpPeers, peerConfig)
 	}
 	return
+}
+
+// trimIPv6Brackets removes the square brackets around an IPv6 address (e.g. [fd00::1]).
+// A value without any square bracket is returned as it is. A value with square brackets
+// anywhere else, or with only one of them, is an error. Empty brackets return "".
+func trimIPv6Brackets(value string) (string, error) {
+	if !strings.ContainsAny(value, "[]") {
+		return value, nil
+	}
+	inner, ok := strings.CutPrefix(value, "[")
+	if ok {
+		inner, ok = strings.CutSuffix(inner, "]")
+	}
+	if !ok || strings.ContainsAny(inner, "[]") {
+		return "", fmt.Errorf("IPv6 address must be enclosed in exactly one pair of square brackets (e.g. [fd00::1]) [%s]", value)
+	}
+	return inner, nil
 }
 
 // splitBGPPeerOptions splits the MP-BGP and BFD options of a peer at the colons.

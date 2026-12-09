@@ -114,6 +114,16 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "multi-protocol, fixed IPv6 nexthop with a doubled opening square bracket",
+			args:    args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[[fd00::1]"},
+			wantErr: true,
+		},
+		{
+			name:    "multi-protocol, fixed IPv6 nexthop with a doubled closing square bracket",
+			args:    args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]]"},
+			wantErr: true,
+		},
+		{
 			name:    "multi-protocol, empty square brackets",
 			args:    args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[]"},
 			wantErr: true,

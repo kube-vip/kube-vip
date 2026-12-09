@@ -535,10 +535,14 @@ func ParseEnvironment(c *Config) error {
 		c.BGPConfig.MpbgpIPv4 = env
 	}
 
-	// MPBGP fixed IPv6
-	env = os.Getenv(mpbgpIPv6)
-	if env != "" {
-		c.BGPConfig.MpbgpIPv6 = env
+	// MPBGP fixed IPv6. Like the per-peer option in bgp_peers, the address may be enclosed in
+	// square brackets. An explicitly empty value (or []) clears a lower-priority file value.
+	if env, ok := os.LookupEnv(mpbgpIPv6); ok {
+		address, err := trimIPv6Brackets(env)
+		if err != nil {
+			return fmt.Errorf("%s: %w", mpbgpIPv6, err)
+		}
+		c.BGPConfig.MpbgpIPv6 = address
 	}
 
 	// BGP Peer mutlihop
@@ -889,7 +893,7 @@ func ParseEnvironment(c *Config) error {
 		svcLeaseName: &c.ServicesLeaseName, lbClassName: &c.LoadBalancerClassName, vipSubnet: &c.VIPSubnet,
 		annotations: &c.Annotations, dnsMode: &c.DNSMode, dhcpMode: &c.DHCPMode,
 		bgpRouterID: &c.BGPConfig.RouterID, mpbgpNexthop: &c.BGPConfig.MpbgpNexthop,
-		mpbgpIPv4: &c.BGPConfig.MpbgpIPv4, mpbgpIPv6: &c.BGPConfig.MpbgpIPv6,
+		mpbgpIPv4:       &c.BGPConfig.MpbgpIPv4,
 		bgpPeerPassword: &c.BGPPeerConfig.Password, bgpSourceIF: &c.BGPConfig.SourceIF,
 		bgpSourceIP: &c.BGPConfig.SourceIP, controlPlaneHealthCheckAddress: &c.ControlPlaneHealthCheck.Address,
 		controlPlaneHealthCheckCAPath:         &c.ControlPlaneHealthCheck.CAPath,
@@ -905,10 +909,6 @@ func ParseEnvironment(c *Config) error {
 		if value, ok := os.LookupEnv(name); ok {
 			*destination = value
 		}
-	}
-	// Like the per-peer option in bgp_peers, the fixed IPv6 address may be enclosed in square brackets
-	if value, ok := os.LookupEnv(mpbgpIPv6); ok && strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
-		c.BGPConfig.MpbgpIPv6 = value[1 : len(value)-1]
 	}
 	if value, ok := os.LookupEnv(instanceName); ok && value != "" {
 		c.InstanceName = value
