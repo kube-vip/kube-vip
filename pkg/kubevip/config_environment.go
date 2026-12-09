@@ -232,6 +232,15 @@ func ParseEnvironment(c *Config) error {
 		c.EnableServicesElection = b
 	}
 
+	env = os.Getenv(svcElectionPlacement)
+	if env != "" {
+		b, err := strconv.ParseBool(env)
+		if err != nil {
+			return fmt.Errorf("parsing env var %s (value: %s): %w", svcElectionPlacement, env, err)
+		}
+		c.EnableServicesElectionPlacement = b
+	}
+
 	// Find load-balancer class only
 	env = os.Getenv(lbClassOnly)
 	if env != "" {

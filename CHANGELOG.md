@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- Optional placement of per-Service Leases, so Service VIPs spread evenly across nodes instead of piling up on the node with the fastest write path to the API server. With `svc_election_placement` (`--servicesElectionPlacement`), every instance publishes a member Lease (`kubevip-member-<node>`) listing the Service Leases it campaigns for and leads. The member with the lowest node name assigns each Lease that nobody leads to the candidate leading the fewest, and only that node may take it. Leases that are led are never moved, and any candidate may take a Lease that stays free for one lease duration. Kubernetes leader election only; off by default. Refs #877.
 - BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)) support in BGP mode, so BGP sessions and routes can be monitored from a BMP station. Fixes #1605.
   - Reports Peer Up and Peer Down notifications for every BGP session and, by default, the control plane and Service VIP routes kube-vip advertises (`local-rib`, [RFC 9069](https://www.rfc-editor.org/rfc/rfc9069))
   - Optional periodic Statistics Reports for each established session
