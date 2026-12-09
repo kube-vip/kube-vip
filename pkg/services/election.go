@@ -86,6 +86,14 @@ func (a *electionAdapter) Cleanup(ctx context.Context, service *v1.Service, svcC
 
 // RunCampaign implements serviceelection.CampaignRunner.
 func (a *electionAdapter) RunCampaign(ctx context.Context, run *election.RunConfig) error {
+	if view := a.processor.placementView(); view != nil {
+		var withdraw func()
+		run, withdraw = placedCampaign(view, run)
+		defer withdraw()
+		if !view.waitPlaced(ctx, run.LeaseID.NamespacedName()) {
+			return nil
+		}
+	}
 	return election.RunOrDie(ctx, run, a.processor.config)
 }
 
@@ -101,4 +109,26 @@ func (a *electionAdapter) ScheduleRestart(ctx context.Context, delay time.Durati
 			restart()
 		}
 	})
+}
+
+// placedCampaign returns a copy of run that only takes its Lease as the placement target and
+// that tells the view when it leads. withdraw ends the candidacy.
+func placedCampaign(view *placementView, run *election.RunConfig) (placed *election.RunConfig, withdraw func()) {
+	key := run.LeaseID.NamespacedName()
+	started, stopped := run.OnStartedLeading, run.OnStoppedLeading
+	gated := *run
+	gated.Allow = func() bool { return view.allow(key) }
+	gated.OnStartedLeading = func(leaderCtx context.Context) {
+		view.setLeading(key, true)
+		if started != nil {
+			started(leaderCtx)
+		}
+	}
+	gated.OnStoppedLeading = func() {
+		view.setLeading(key, false)
+		if stopped != nil {
+			stopped()
+		}
+	}
+	return &gated, view.campaign(key)
 }
