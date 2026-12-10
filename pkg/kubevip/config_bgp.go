@@ -30,6 +30,8 @@ type BGPPeer struct {
 	BFDReceiveInterval  uint32 `yaml:"bfdReceiveInterval"`
 	BFDTransmitInterval uint32 `yaml:"bfdTransmitInterval"`
 	BFDDetectMultiplier uint32 `yaml:"bfdDetectMultiplier"`
+	BFDMultihop         bool   `yaml:"bfdMultihop"`
+	BFDPort             uint16 `yaml:"bfdPort"`
 }
 
 // Config defines the BGP server configuration
@@ -179,7 +181,9 @@ func (c BMPConfig) Parse() ([]netip.AddrPort, api.AddBmpRequest_MonitoringPolicy
 // <multihop> - Optional flag to indicate if this is a multihop peer (true/false, default: false)
 // <port> - Optional BGP port number (default: 179)
 // <optional mpbgp options> - Optional MP-BGP parameters in the format of key=value pairs separated by ';' (e.g. mpbgp_nexthop=auto_sourceif;mpbgp_ipv4=). An IPv6 address has to be enclosed in square brackets, like the address of the peer (e.g. mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00:100:64::10])
-// <BFD options> - Optional BFD parameters (if any) in the format of semicolon-separated values (enable, receive_interval, transmit_interval, detect_multiplier) (e.g. true;300;300;3)
+// <BFD options> - Optional BFD parameters (if any) in the format of semicolon-separated values (enable, receive_interval, transmit_interval, detect_multiplier, optional multihop, optional destination port) (e.g. true;300;300;3 or true;300;300;3;true;4784)
+// BFD multihop defaults to the <multihop> setting of the peer.
+// When the BFD destination port is not set, GoBGP uses 3784 for single-hop and 4784 for multihop sessions.
 
 // ParseBGPPeerConfig - take a string and parses it into an array of peers
 func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
@@ -312,12 +316,15 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 		bfdReceiveInterval := uint64(300)
 		bfdTransmitInterval := uint64(300)
 		bfdDetectMultiplier := uint64(3)
+		bfdMultihop := false
+		bfdPort := uint64(0)
 
 		if len(peer) >= 7 && peer[6] != "" {
 			c := strings.Split(peer[6], ";")
 			if len(c) < 4 {
 				return nil, fmt.Errorf("BFD configuration error: at least 4 parameters are required (enable, receive_interval, transmit_interval, detect_multiplier) [%s]", peer[6])
 			}
+			bfdMultihop = multiHop
 			bfdEnabled, err = strconv.ParseBool(c[0])
 			if err != nil {
 				return nil, fmt.Errorf("BFD configuration error: invalid value for bfd_enabled (true/false) [%s]", c[0])
@@ -342,6 +349,18 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 					return nil, fmt.Errorf("BFD configuration error: invalid value for bfd_detect_multiplier [%s]", c[3])
 				}
 			}
+			if len(c) > 4 && c[4] != "" {
+				bfdMultihop, err = strconv.ParseBool(c[4])
+				if err != nil {
+					return nil, fmt.Errorf("BFD configuration error: invalid value for bfd_multihop (true/false) [%s]", c[4])
+				}
+			}
+			if len(c) > 5 && c[5] != "" {
+				bfdPort, err = strconv.ParseUint(c[5], 10, 16)
+				if err != nil || bfdPort == 0 {
+					return nil, fmt.Errorf("BFD configuration error: invalid value for bfd_port [%s]", c[5])
+				}
+			}
 		}
 
 		peerConfig := BGPPeer{
@@ -359,6 +378,8 @@ func ParseBGPPeerConfig(config string) (bgpPeers []BGPPeer, err error) {
 			BFDReceiveInterval:  uint32(bfdReceiveInterval),
 			BFDTransmitInterval: uint32(bfdTransmitInterval),
 			BFDDetectMultiplier: uint32(bfdDetectMultiplier),
+			BFDMultihop:         bfdMultihop,
+			BFDPort:             uint16(bfdPort),
 		}
 
 		bgpPeers = append(bgpPeers, peerConfig)
