@@ -104,7 +104,9 @@ func TestFindWorkingKubernetesAddressReturnsConfigError(t *testing.T) {
 	if err == nil || config != nil {
 		t.Fatalf("findWorkingKubernetesAddress() = %v, %v, want an error", config, err)
 	}
-	if !strings.Contains(err.Error(), "failed to build config from file '"+configPath+"'") {
-		t.Fatalf("error %q does not include the kubeconfig error", err)
+	// One kubeconfig error is recorded for every address in the certificate.
+	want := len(server.Certificate().IPAddresses)
+	if got := strings.Count(err.Error(), "failed to build config from file '"+configPath+"'"); got != want {
+		t.Fatalf("error %q includes the kubeconfig error %d times, want %d", err, got, want)
 	}
 }

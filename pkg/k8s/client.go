@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"time"
@@ -103,13 +104,13 @@ func findWorkingKubernetesAddress(localAddress, configPath string, inCluster boo
 	if err != nil {
 		return nil, err
 	}
-	lastErr := fmt.Errorf("no IP addresses in the certificate of %s", localAddress)
+	var errs error
 	for x := range ips {
 		log.Debug("[k8s client] testing", "address", ips[x].String())
 		c, err := NewRestConfig(configPath, inCluster, net.JoinHostPort(ips[x].String(), "6443"))
 		if err != nil {
 			log.Error("failed to create k8s REST config", "err", err)
-			lastErr = err
+			errs = errors.Join(errs, err)
 			continue
 		}
 
@@ -117,7 +118,7 @@ func findWorkingKubernetesAddress(localAddress, configPath string, inCluster boo
 		k, err := NewClientset(c)
 		if err != nil {
 			log.Error("failed to create k8s clientset", "err", err)
-			lastErr = err
+			errs = errors.Join(errs, err)
 			continue
 		}
 
@@ -127,7 +128,10 @@ func findWorkingKubernetesAddress(localAddress, configPath string, inCluster boo
 			c.Timeout = defaultTimeout
 			return c, nil
 		}
-		lastErr = err
+		errs = errors.Join(errs, err)
 	}
-	return nil, fmt.Errorf("unable to find a working address for the local API server: %w", lastErr)
+	if errs == nil {
+		errs = fmt.Errorf("no IP addresses in the certificate of %s", localAddress)
+	}
+	return nil, fmt.Errorf("unable to find a working address for the local API server: %w", errs)
 }
