@@ -145,11 +145,31 @@ func (b *Server) AddPeer(ctx context.Context, peer kubevip.BGPPeer) (err error) 
 		b.setPeerSource(p)
 	}
 
+	b.storePeerPort(p.GetConf().GetNeighborAddress(), remotePort)
+	b.storePeerPort(p.GetState().GetNeighborAddress(), remotePort)
+
 	if err := b.s.AddPeer(ctx, &api.AddPeerRequest{Peer: p}); err != nil {
 		return fmt.Errorf("failed to add peer: %v", err)
 	}
 	log.Info("[BGP]", "peer", p.Conf.NeighborAddress, "AS", p.Conf.PeerAsn, "BFD", p.Bfd)
 	return nil
+}
+
+func (b *Server) storePeerPort(address string, port uint32) {
+	if addr, err := netip.ParseAddr(address); err == nil {
+		b.peerPorts.Store(addr.Unmap(), port)
+	}
+}
+
+// PeerPort returns the configured remote port of the peer at addr, or the
+// default BGP port. Peer state events carry the port of the live TCP
+// connection instead, which is 0 before a session connects and ephemeral for
+// inbound sessions.
+func (b *Server) PeerPort(addr netip.Addr) uint32 {
+	if port, ok := b.peerPorts.Load(addr.Unmap()); ok {
+		return port.(uint32)
+	}
+	return defaultBGPPort
 }
 
 func (b *Server) setPeerSource(p *api.Peer) {

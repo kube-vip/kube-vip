@@ -32,6 +32,9 @@ type Server struct {
 	// bmpServers are the BGP Monitoring Protocol stations the server reports to
 	bmpServers []netip.AddrPort
 	bmpPolicy  api.AddBmpRequest_MonitoringPolicy
+
+	// peerPorts maps a peer's neighbor address to its configured remote port.
+	peerPorts sync.Map
 }
 
 // NewBGPServer takes a configuration and returns a running BGP server instance
