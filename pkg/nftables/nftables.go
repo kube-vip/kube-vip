@@ -1096,10 +1096,7 @@ func ApplyDNAT(
 	IPv6 := utils.IsIPv6(vipIP)
 
 	// Parse and validate all target IPs, ensuring they match VIP's IP version
-	parsedTargets := make([]struct {
-		ip   net.IP
-		port uint16
-	}, len(targets))
+	parsedTargets := make([]parsedDNATTarget, len(targets))
 	for i, t := range targets {
 		ip := net.ParseIP(t.IP)
 		if ip == nil {
@@ -1175,25 +1172,12 @@ func ApplyDNAT(
 		DataType: nftables.TypeInetService,
 	}
 
-	dnatMapElements := make([]nftables.SetElement, len(parsedTargets))
-	for i, t := range parsedTargets {
-		dnatMapElements[i] = nftables.SetElement{
-			Key: binaryutil.NativeEndian.PutUint32(uint32(i)), //nolint:gosec
-			Val: ipToBytes(t.ip, IPv6),
-		}
-	}
+	dnatMapElements, portElements := buildDNATMapElements(parsedTargets, IPv6)
 
 	if err := conn.AddSet(dnatMap, dnatMapElements); err != nil {
 		return fmt.Errorf("failed to create DNAT map: %w", err)
 	}
 	if len(parsedTargets) > 1 {
-		portElements := make([]nftables.SetElement, len(parsedTargets))
-		for i, t := range parsedTargets {
-			portElements[i] = nftables.SetElement{
-				Key: binaryutil.BigEndian.PutUint32(uint32(i)), //nolint:gosec
-				Val: binaryutil.BigEndian.PutUint16(t.port),
-			}
-		}
 		if err := conn.AddSet(dnatPortsMap, portElements); err != nil {
 			return fmt.Errorf("failed to create DNAT port map: %w", err)
 		}
@@ -1283,6 +1267,34 @@ func ApplyDNAT(
 	}
 
 	return nil
+}
+
+type parsedDNATTarget struct {
+	ip   net.IP
+	port uint16
+}
+
+// buildDNATMapElements encodes both DNAT map element lists using native-endian
+// uint32 keys to match the host-endian index written by expr.Numgen.
+func buildDNATMapElements(targets []parsedDNATTarget, ipv6 bool) (addrElements, portElements []nftables.SetElement) {
+	addrElements = make([]nftables.SetElement, len(targets))
+	if len(targets) > 1 {
+		portElements = make([]nftables.SetElement, len(targets))
+	}
+	for i, t := range targets {
+		key := binaryutil.NativeEndian.PutUint32(uint32(i)) //nolint:gosec
+		addrElements[i] = nftables.SetElement{
+			Key: key,
+			Val: ipToBytes(t.ip, ipv6),
+		}
+		if len(targets) > 1 {
+			portElements[i] = nftables.SetElement{
+				Key: key,
+				Val: binaryutil.BigEndian.PutUint16(t.port),
+			}
+		}
+	}
+	return addrElements, portElements
 }
 
 // multiTargetDNATExprs builds a DNAT rule that picks a random target index and

@@ -1,9 +1,12 @@
 package nftables
 
 import (
+	"bytes"
+	"net"
 	"testing"
 
 	googlenftables "github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 )
 
@@ -254,5 +257,32 @@ func TestMultiTargetDNATLookupsUseTargetIndex(t *testing.T) {
 	}
 	if got, ok := lookups["dnat_svc_ports"]; !ok || got != 2 {
 		t.Fatalf("port lookup dest register = %d (found %t), want 2", got, ok)
+	}
+}
+
+func TestBuildDNATMapElementsUsesMatchingNativeKeys(t *testing.T) {
+	targets := []parsedDNATTarget{
+		{ip: net.ParseIP("10.244.0.10"), port: 8080},
+		{ip: net.ParseIP("10.244.0.11"), port: 9090},
+		{ip: net.ParseIP("10.244.0.12"), port: 7070},
+	}
+
+	addrElems, portElems := buildDNATMapElements(targets, false)
+	if len(addrElems) != len(targets) || len(portElems) != len(targets) {
+		t.Fatalf("got %d addr and %d port elements, want %d each", len(addrElems), len(portElems), len(targets))
+	}
+
+	for i, target := range targets {
+		wantKey := binaryutil.NativeEndian.PutUint32(uint32(i))
+		if !bytes.Equal(addrElems[i].Key, wantKey) {
+			t.Fatalf("addr element %d key = %x, want %x", i, addrElems[i].Key, wantKey)
+		}
+		if !bytes.Equal(portElems[i].Key, wantKey) {
+			t.Fatalf("port element %d key = %x, want %x", i, portElems[i].Key, wantKey)
+		}
+		wantPort := binaryutil.BigEndian.PutUint16(target.port)
+		if !bytes.Equal(portElems[i].Val, wantPort) {
+			t.Fatalf("port element %d val = %x, want %x", i, portElems[i].Val, wantPort)
+		}
 	}
 }
