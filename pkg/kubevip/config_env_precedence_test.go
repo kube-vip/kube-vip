@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
+
+	"github.com/kube-vip/kube-vip/pkg/detector"
 )
 
 func TestParseEnvironmentPreservesConfiguredARPAndDHCPValues(t *testing.T) {
@@ -148,6 +150,57 @@ func TestLoadConfigFromFileDHCPAndDNSModes(t *testing.T) {
 				t.Fatalf("DHCPMode = %q, want %q", config.DHCPMode, "ipv6")
 			}
 		})
+	}
+}
+
+func TestParseEnvironmentBGPRouterIDFromInterface(t *testing.T) {
+	iface, address, err := detector.FindIPAddress("")
+	if err != nil {
+		t.Skipf("no interface with a non-loopback address: %v", err)
+	}
+	empty, routerID := "", "192.0.2.1"
+
+	tests := []struct {
+		name     string
+		routerID *string
+		want     string
+	}{
+		{name: "bgp_routerid unset", want: address},
+		// Generated manifests carry bgp_routerid without a value unless --bgpRouterID is given.
+		{name: "bgp_routerid empty", routerID: &empty, want: address},
+		{name: "bgp_routerid set", routerID: &routerID, want: routerID},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(bgpRouterInterface, iface)
+			if tt.routerID != nil {
+				t.Setenv(bgpRouterID, *tt.routerID)
+			} else {
+				unsetEnv(t, bgpRouterID)
+			}
+
+			config := Config{BGPConfig: BGPConfig{RouterID: "198.51.100.1"}}
+			if err := ParseEnvironment(&config); err != nil {
+				t.Fatalf("ParseEnvironment() error = %v", err)
+			}
+			if config.BGPConfig.RouterID != tt.want {
+				t.Fatalf("RouterID = %q, want %q", config.BGPConfig.RouterID, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseEnvironmentEmptyBGPRouterIDClearsConfiguredValue(t *testing.T) {
+	unsetEnv(t, bgpRouterInterface)
+	t.Setenv(bgpRouterID, "")
+
+	config := Config{BGPConfig: BGPConfig{RouterID: "198.51.100.1"}}
+	if err := ParseEnvironment(&config); err != nil {
+		t.Fatalf("ParseEnvironment() error = %v", err)
+	}
+	if config.BGPConfig.RouterID != "" {
+		t.Fatalf("RouterID = %q, want it cleared", config.BGPConfig.RouterID)
 	}
 }
 
