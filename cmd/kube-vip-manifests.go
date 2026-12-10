@@ -159,7 +159,6 @@ The output is a multi-document YAML (separated by '---'). It is safe to apply di
 Without --role, it generates a ClusterRole and ClusterRoleBinding, which is the default behaviour and suitable for most cluster-wide deployments.`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
 		cmd.SilenceUsage = true
-		var err error
 
 		initConfig.LoadBalancers = append(initConfig.LoadBalancers, initLoadBalancer)
 		if err := kubevip.ParseEnvironment(&initConfig); err != nil {
@@ -176,6 +175,7 @@ Without --role, it generates a ClusterRole and ClusterRoleBinding, which is the 
 
 		// Ensure there is an address to generate the CIDR from
 		if initConfig.VIPSubnet == "" && initConfig.Address != "" {
+			var err error
 			initConfig.VIPSubnet, err = GenerateCidrRange(initConfig.Address, initConfig.DNSMode)
 			if err != nil {
 				return fmt.Errorf("generating VIPSubnet: %w", err)
