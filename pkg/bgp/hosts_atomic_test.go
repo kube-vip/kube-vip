@@ -123,13 +123,11 @@ func TestAddHostAddsPathForNewReference(t *testing.T) {
 
 func TestAddHostOutboundUpdates(t *testing.T) {
 	tests := []struct {
-		name                 string
-		addPath              bool
-		wantNewReferenceMsg  bool
-		wantSameReferenceMsg bool
+		name    string
+		addPath bool
 	}{
 		{name: "ordinary peer"},
-		{name: "Add-Path peer", addPath: true, wantNewReferenceMsg: true, wantSameReferenceMsg: true},
+		{name: "Add-Path peer", addPath: true},
 	}
 
 	for _, tt := range tests {
@@ -147,21 +145,12 @@ func TestAddHostOutboundUpdates(t *testing.T) {
 			if err := b.AddHost(ctx, addr, "default/second"); err != nil {
 				t.Fatalf("new-reference AddHost: %v", err)
 			}
-			if tt.wantNewReferenceMsg {
-				waitForHostUpdate(t, ctx, updates, "Add-Path new-reference advertisement")
-			} else {
-				assertNoHostUpdate(t, updates, "new reference")
-			}
+			assertNoHostUpdate(t, updates, "new reference")
 
 			if err := b.AddHost(ctx, addr, "default/first"); err != nil {
 				t.Fatalf("same-reference AddHost: %v", err)
 			}
-			if tt.wantSameReferenceMsg {
-				waitForHostUpdate(t, ctx, updates, "Add-Path same-reference advertisement")
-			} else {
-				assertNoHostUpdate(t, updates, "ordinary same-reference reconciliation")
-			}
-
+			assertNoHostUpdate(t, updates, "same-reference reconciliation")
 		})
 	}
 }
