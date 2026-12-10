@@ -188,6 +188,12 @@ rules. To change the interval, set `--egressVerificationInterval=30`, the
 in the config file. The interval is in seconds. A value of `0` uses the default
 of 60 seconds.
 
+## Prometheus metrics
+
+kube-vip exposes a Prometheus endpoint at `/metrics` by default. See the
+[metrics reference](docs/metrics.md) for the complete metric catalog,
+configuration, labels, and example queries.
+
 ## Why?
 
 The purpose of `kube-vip` is to simplify the building of HA Kubernetes clusters, which at this time can involve a few components and configurations that all need to be managed. This was blogged about in detail by [thebsdbox](https://twitter.com/thebsdbox/) here -> [https://thebsdbox.co.uk/2020/01/02/Designing-Building-HA-bare-metal-Kubernetes-cluster/#Networking-load-balancing](https://thebsdbox.co.uk/2020/01/02/Designing-Building-HA-bare-metal-Kubernetes-cluster/#Networking-load-balancing).
