@@ -165,3 +165,63 @@ func unsetEnv(t *testing.T, name string) {
 		}
 	})
 }
+
+func TestMergeConfigFromFileMpbgpIPv6(t *testing.T) {
+	cases := []struct {
+		name     string
+		file     string
+		wantIPv6 string
+		wantPeer string
+		wantErr  bool
+	}{
+		{
+			name:     "without square brackets",
+			file:     "bgpConfig:\n  mpbgpIPv6: \"fd00::1\"\n  peers:\n    - address: 192.168.0.10\n      mpbgpIPv6: \"fd00::2\"\n",
+			wantIPv6: "fd00::1",
+			wantPeer: "fd00::2",
+		},
+		{
+			name:     "in square brackets",
+			file:     "bgpConfig:\n  mpbgpIPv6: \"[fd00::1]\"\n  peers:\n    - address: 192.168.0.10\n      mpbgpIPv6: \"[fd00::2]\"\n",
+			wantIPv6: "fd00::1",
+			wantPeer: "fd00::2",
+		},
+		{
+			name:    "empty square brackets",
+			file:    "bgpConfig:\n  mpbgpIPv6: \"[]\"\n",
+			wantErr: true,
+		},
+		{
+			name:    "unbalanced square brackets on a peer",
+			file:    "bgpConfig:\n  peers:\n    - address: 192.168.0.10\n      mpbgpIPv6: \"[fd00::2\"\n",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.file), 0o600); err != nil {
+				t.Fatalf("write config file: %v", err)
+			}
+
+			config := Config{}
+			err := MergeConfigFromFile(&config, path)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got MpbgpIPv6 = %q", config.BGPConfig.MpbgpIPv6)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MergeConfigFromFile() error = %v", err)
+			}
+			if config.BGPConfig.MpbgpIPv6 != tc.wantIPv6 {
+				t.Fatalf("MpbgpIPv6 = %q, want %q", config.BGPConfig.MpbgpIPv6, tc.wantIPv6)
+			}
+			if got := config.BGPConfig.Peers[0].MpbgpIPv6; got != tc.wantPeer {
+				t.Fatalf("Peers[0].MpbgpIPv6 = %q, want %q", got, tc.wantPeer)
+			}
+		})
+	}
+}
