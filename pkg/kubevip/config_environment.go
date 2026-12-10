@@ -15,6 +15,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// findIPAddress looks up the address of the bgp_routerinterface interface. Tests replace it.
+var findIPAddress = detector.FindIPAddress
+
 // ParseEnvironment - will popultate the configuration from environment variables
 func ParseEnvironment(c *Config) error {
 	if c == nil {
@@ -898,16 +901,14 @@ func ParseEnvironment(c *Config) error {
 	}
 
 	// BGP Router interface determines an interface that we can use to find an address for.
-	// It sets the router ID unless bgp_routerid has a value, and comes after the loop above
-	// because generated manifests carry an empty bgp_routerid unless --bgpRouterID is given.
-	if env := os.Getenv(bgpRouterInterface); env != "" {
-		_, address, err := detector.FindIPAddress(env)
+	// It is only used when no router ID is set, and comes after the loop above because
+	// generated manifests carry an empty bgp_routerid unless --bgpRouterID is given.
+	if env := os.Getenv(bgpRouterInterface); env != "" && c.BGPConfig.RouterID == "" {
+		_, address, err := findIPAddress(env)
 		if err != nil {
 			return err
 		}
-		if os.Getenv(bgpRouterID) == "" {
-			c.BGPConfig.RouterID = address
-		}
+		c.BGPConfig.RouterID = address
 	}
 
 	if value, ok := os.LookupEnv(instanceName); ok && value != "" {

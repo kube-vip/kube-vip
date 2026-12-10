@@ -1,12 +1,11 @@
 package kubevip
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
-
-	"github.com/kube-vip/kube-vip/pkg/detector"
 )
 
 func TestParseEnvironmentPreservesConfiguredARPAndDHCPValues(t *testing.T) {
@@ -154,34 +153,44 @@ func TestLoadConfigFromFileDHCPAndDNSModes(t *testing.T) {
 }
 
 func TestParseEnvironmentBGPRouterIDFromInterface(t *testing.T) {
-	iface, address, err := detector.FindIPAddress("")
-	if err != nil {
-		t.Skipf("no interface with a non-loopback address: %v", err)
-	}
+	stubFindIPAddress(t, map[string]string{"eth1": "203.0.113.1"})
 	empty, routerID := "", "192.0.2.1"
 
 	tests := []struct {
-		name     string
-		routerID *string
-		want     string
+		name       string
+		iface      string
+		routerID   *string
+		configured string
+		want       string
+		wantErr    bool
 	}{
-		{name: "bgp_routerid unset", want: address},
+		{name: "bgp_routerid unset", iface: "eth1", want: "203.0.113.1"},
+		{name: "bgp_routerid unset with a configured router ID", iface: "eth1", configured: "198.51.100.1", want: "198.51.100.1"},
 		// Generated manifests carry bgp_routerid without a value unless --bgpRouterID is given.
-		{name: "bgp_routerid empty", routerID: &empty, want: address},
-		{name: "bgp_routerid set", routerID: &routerID, want: routerID},
+		{name: "bgp_routerid empty", iface: "eth1", routerID: &empty, configured: "198.51.100.1", want: "203.0.113.1"},
+		{name: "bgp_routerid set", iface: "eth1", routerID: &routerID, want: routerID},
+		{name: "bgp_routerid set with an unknown interface", iface: "eth9", routerID: &routerID, want: routerID},
+		{name: "bgp_routerid unset with an unknown interface", iface: "eth9", wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv(bgpRouterInterface, iface)
+			t.Setenv(bgpRouterInterface, tt.iface)
 			if tt.routerID != nil {
 				t.Setenv(bgpRouterID, *tt.routerID)
 			} else {
 				unsetEnv(t, bgpRouterID)
 			}
 
-			config := Config{BGPConfig: BGPConfig{RouterID: "198.51.100.1"}}
-			if err := ParseEnvironment(&config); err != nil {
+			config := Config{BGPConfig: BGPConfig{RouterID: tt.configured}}
+			err := ParseEnvironment(&config)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseEnvironment() error = nil, want an error")
+				}
+				return
+			}
+			if err != nil {
 				t.Fatalf("ParseEnvironment() error = %v", err)
 			}
 			if config.BGPConfig.RouterID != tt.want {
@@ -201,6 +210,20 @@ func TestParseEnvironmentEmptyBGPRouterIDClearsConfiguredValue(t *testing.T) {
 	}
 	if config.BGPConfig.RouterID != "" {
 		t.Fatalf("RouterID = %q, want it cleared", config.BGPConfig.RouterID)
+	}
+}
+
+// stubFindIPAddress makes the bgp_routerinterface lookup return the given addresses, keyed by interface name.
+func stubFindIPAddress(t *testing.T, addresses map[string]string) {
+	t.Helper()
+	original := findIPAddress
+	t.Cleanup(func() { findIPAddress = original })
+	findIPAddress = func(name string) (string, string, error) {
+		address, ok := addresses[name]
+		if !ok {
+			return "", "", fmt.Errorf("unknown interface [%s]", name)
+		}
+		return name, address, nil
 	}
 }
 
