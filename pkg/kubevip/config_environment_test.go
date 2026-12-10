@@ -132,7 +132,7 @@ func TestParseEnvironmentMpbgpIPv6(t *testing.T) {
 		{name: "without square brackets", value: "fd00::1", want: "fd00::1"},
 		{name: "in square brackets", value: "[fd00::1]", want: "fd00::1"},
 		{name: "empty", value: "", want: ""},
-		{name: "empty square brackets", value: "[]", want: ""},
+		{name: "empty square brackets", value: "[]", wantErr: true},
 		{name: "unclosed square bracket", value: "[fd00::1", wantErr: true},
 		{name: "doubled square brackets", value: "[[fd00::1]]", wantErr: true},
 	}

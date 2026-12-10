@@ -536,7 +536,7 @@ func ParseEnvironment(c *Config) error {
 	}
 
 	// MPBGP fixed IPv6. Like the per-peer option in bgp_peers, the address may be enclosed in
-	// square brackets. An explicitly empty value (or []) clears a lower-priority file value.
+	// square brackets. An explicitly empty value clears a lower-priority file value.
 	if env, ok := os.LookupEnv(mpbgpIPv6); ok {
 		address, err := trimIPv6Brackets(env)
 		if err != nil {
@@ -952,6 +952,10 @@ func MergeConfigFromFile(config *Config, configFilePath string) error {
 	if err := decoder.Decode(config); err != nil {
 		format := strings.TrimPrefix(strings.ToUpper(ext), ".")
 		return fmt.Errorf("failed to parse %s config file %s: %w", format, configFilePath, err)
+	}
+
+	if err := trimMpbgpIPv6Brackets(config); err != nil {
+		return fmt.Errorf("invalid config file %s: %w", configFilePath, err)
 	}
 
 	// Runtime BGP consumes BGPConfig.Peers. BGPPeerConfig is retained for CLI
