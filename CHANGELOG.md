@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Read `kube-vip.io/egress-internal` as a boolean, ignoring surrounding spaces and case, so `"false"` (or `"0"`, `"f"`) disables the internal nftables egress implementation instead of selecting it when `egressWithNftables` is off. An unset or empty value still leaves it off, and a value that is not a boolean still turns it on.
+- Return an error instead of panicking with a nil pointer dereference when control-plane address detection (`cp_detect`, `--autodetectcp`) cannot build a client from the kubeconfig, and report the error of every address when no local API server address works instead of `[<nil>]`.
 - Return a nonzero exit status from `kube-vip manifest rbac` when configuration fails, and keep the help text out of stdout so it is not piped into `kubectl apply`.
 - Keep the BGP router ID looked up from `bgp_routerinterface` when `bgp_routerid` is present but empty, as in manifests generated without `--bgpRouterID`. Since v1.3.0 the empty value cleared it and the BGP server failed to start with `invalid router-id format`. `bgp_routerinterface` is now only looked up when no router ID is set.
 - Return a nonzero exit status from `kube-vip kubeadm init` when configuration or manifest generation fails, and keep the help text out of stdout so it is not written into the static Pod manifest. Fixes #1899.
