@@ -144,7 +144,7 @@ func TestGlobalElectionContributesDynamicVIPsToSharedLease(t *testing.T) {
 	common := &Common{config: config, leaseMgr: leaseMgr, killFunc: func() {}}
 	done := make(chan struct{})
 	go func() {
-		common.runGlobalElectionWithVIPProvider(context.Background(), actions, config.LeaseName, config, nil, serviceProvider)
+		common.runGlobalElectionWithVIPProvider(context.Background(), actions, config.LeaseName, config, nil, serviceProvider, true)
 		close(done)
 	}()
 	select {
