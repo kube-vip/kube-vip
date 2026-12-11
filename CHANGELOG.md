@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Return a nonzero exit status from `kube-vip manifest rbac` when configuration fails, and keep the help text out of stdout so it is not piped into `kubectl apply`.
+- Keep the BGP router ID looked up from `bgp_routerinterface` when `bgp_routerid` is present but empty, as in manifests generated without `--bgpRouterID`. Since v1.3.0 the empty value cleared it and the BGP server failed to start with `invalid router-id format`. `bgp_routerinterface` is now only looked up when no router ID is set.
 - Return a nonzero exit status from `kube-vip kubeadm init` when configuration or manifest generation fails, and keep the help text out of stdout so it is not written into the static Pod manifest. Fixes #1899.
 - Treat a kubeconfig path that cannot be stat'ed (permission denied, a parent that is not a directory) as missing instead of panicking with a nil pointer dereference when choosing the Kubernetes client configuration. Fixes #1901.
 - Start per-Service leader election for opted-in endpointless Cluster Services even when no endpoint object exists. Refs #1886.
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- Accept an IPv6 address in the per-peer `mpbgp_ipv6` option of `bgp_peers` / `--bgppeers` when it is enclosed in square brackets (e.g. `mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]`), like the address of the peer. The `mpbgp_ipv6` environment variable and `mpbgpIPv6` in the configuration file accept the square brackets too. Before, the colons in the address were read as field separators, which cut the address short, dropped any BFD options that followed it, or failed with an unrelated BFD configuration error. A per-peer address without square brackets, empty or unbalanced square brackets (in any of the three places), or more fields than a peer has are now rejected with an error, so a configuration that was silently cut short before now fails to load.
 - BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)) support in BGP mode, so BGP sessions and routes can be monitored from a BMP station. Fixes #1605.
   - Reports Peer Up and Peer Down notifications for every BGP session and, by default, the control plane and Service VIP routes kube-vip advertises (`local-rib`, [RFC 9069](https://www.rfc-editor.org/rfc/rfc9069))
   - Optional periodic Statistics Reports for each established session
