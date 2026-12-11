@@ -15,6 +15,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// findIPAddress looks up the address of the bgp_routerinterface interface. Tests replace it.
+var findIPAddress = detector.FindIPAddress
+
 // ParseEnvironment - will popultate the configuration from environment variables
 func ParseEnvironment(c *Config) error {
 	if c == nil {
@@ -475,16 +478,6 @@ func ParseEnvironment(c *Config) error {
 		c.BGPAttachIPToInterface = b
 	}
 
-	// BGP Router interface determines an interface that we can use to find an address for
-	env = os.Getenv(bgpRouterInterface)
-	if env != "" {
-		_, address, err := detector.FindIPAddress(env)
-		if err != nil {
-			return err
-		}
-		c.BGPConfig.RouterID = address
-	}
-
 	// RouterID
 	env = os.Getenv(bgpRouterID)
 	if env != "" {
@@ -535,10 +528,14 @@ func ParseEnvironment(c *Config) error {
 		c.BGPConfig.MpbgpIPv4 = env
 	}
 
-	// MPBGP fixed IPv6
-	env = os.Getenv(mpbgpIPv6)
-	if env != "" {
-		c.BGPConfig.MpbgpIPv6 = env
+	// MPBGP fixed IPv6. Like the per-peer option in bgp_peers, the address may be enclosed in
+	// square brackets. An explicitly empty value clears a lower-priority file value.
+	if env, ok := os.LookupEnv(mpbgpIPv6); ok {
+		address, err := trimIPv6Brackets(env)
+		if err != nil {
+			return fmt.Errorf("%s: %w", mpbgpIPv6, err)
+		}
+		c.BGPConfig.MpbgpIPv6 = address
 	}
 
 	// BGP Peer mutlihop
@@ -889,7 +886,7 @@ func ParseEnvironment(c *Config) error {
 		svcLeaseName: &c.ServicesLeaseName, lbClassName: &c.LoadBalancerClassName, vipSubnet: &c.VIPSubnet,
 		annotations: &c.Annotations, dnsMode: &c.DNSMode, dhcpMode: &c.DHCPMode,
 		bgpRouterID: &c.BGPConfig.RouterID, mpbgpNexthop: &c.BGPConfig.MpbgpNexthop,
-		mpbgpIPv4: &c.BGPConfig.MpbgpIPv4, mpbgpIPv6: &c.BGPConfig.MpbgpIPv6,
+		mpbgpIPv4:       &c.BGPConfig.MpbgpIPv4,
 		bgpPeerPassword: &c.BGPPeerConfig.Password, bgpSourceIF: &c.BGPConfig.SourceIF,
 		bgpSourceIP: &c.BGPConfig.SourceIP, controlPlaneHealthCheckAddress: &c.ControlPlaneHealthCheck.Address,
 		controlPlaneHealthCheckCAPath:         &c.ControlPlaneHealthCheck.CAPath,
@@ -906,6 +903,18 @@ func ParseEnvironment(c *Config) error {
 			*destination = value
 		}
 	}
+
+	// BGP Router interface determines an interface that we can use to find an address for.
+	// It is only used when no router ID is set, and comes after the loop above because
+	// generated manifests carry an empty bgp_routerid unless --bgpRouterID is given.
+	if env := os.Getenv(bgpRouterInterface); env != "" && c.BGPConfig.RouterID == "" {
+		_, address, err := findIPAddress(env)
+		if err != nil {
+			return err
+		}
+		c.BGPConfig.RouterID = address
+	}
+
 	if value, ok := os.LookupEnv(instanceName); ok && value != "" {
 		c.InstanceName = value
 	} else if value, ok := os.LookupEnv(strings.ToUpper(instanceName)); ok {
@@ -948,6 +957,10 @@ func MergeConfigFromFile(config *Config, configFilePath string) error {
 	if err := decoder.Decode(config); err != nil {
 		format := strings.TrimPrefix(strings.ToUpper(ext), ".")
 		return fmt.Errorf("failed to parse %s config file %s: %w", format, configFilePath, err)
+	}
+
+	if err := trimMpbgpIPv6Brackets(config); err != nil {
+		return fmt.Errorf("invalid config file %s: %w", configFilePath, err)
 	}
 
 	// Runtime BGP consumes BGPConfig.Peers. BGPPeerConfig is retained for CLI
