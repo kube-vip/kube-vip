@@ -23,7 +23,7 @@ func Teardown(podIP, vipIP, namespace, serviceUUID string, annotations map[strin
 	}
 
 	// Use the internal egress implementation
-	if kubevip.EgressInternalEnabled(annotations) || useNftables {
+	if kubevip.EgressInternalEnabled(annotations, useNftables) {
 		return nftables.DeleteSNATFromAllTables(serviceUUID)
 	}
 

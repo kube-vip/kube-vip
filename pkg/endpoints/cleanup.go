@@ -43,7 +43,7 @@ func CleanupService(ctx context.Context, config *kubevip.Config, bgpServer *bgp.
 		}
 	}
 
-	internalNftablesEgress := kubevip.EgressInternalEnabled(service.Annotations) || config.EgressWithNftables
+	internalNftablesEgress := kubevip.EgressInternalEnabled(service.Annotations, config.EgressWithNftables)
 	if service.Annotations[kubevip.Egress] == "true" && internalNftablesEgress {
 		if err := nftables.DeleteSNATFromAllTables(string(serviceInstance.UID())); err != nil {
 			log.Error("[service] nftables egress teardown", "service", service.Name, "err", err)

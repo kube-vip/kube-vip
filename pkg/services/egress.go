@@ -268,7 +268,7 @@ func (p *Processor) configureEgress(ctx context.Context, vipIP, podIP, namespace
 	}
 
 	// Use the internal egress implementation
-	if kubevip.EgressInternalEnabled(annotations) || p.config.EgressWithNftables {
+	if kubevip.EgressInternalEnabled(annotations, p.config.EgressWithNftables) {
 		var ignoreCIDRs []string
 		// Create an array of CIDRs that we wont SNAT to.
 		if noInternalTraffic == "" || strings.Clone(noInternalTraffic) == "false" || p.config.EnableInternalSNAT {
@@ -558,7 +558,7 @@ func (p *Processor) publishEgressAnnotations(ctx context.Context, service *corev
 
 func (p *Processor) cleanupStaleEgressNftablesChains(service *corev1.Service) error {
 	if service.Annotations[kubevip.Egress] != "true" ||
-		(!kubevip.EgressInternalEnabled(service.Annotations) && !p.config.EgressWithNftables) {
+		!kubevip.EgressInternalEnabled(service.Annotations, p.config.EgressWithNftables) {
 		return nftables.DeleteSNATFromAllTables(string(service.UID))
 	}
 
