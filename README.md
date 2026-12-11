@@ -161,6 +161,18 @@ generator-only `loadBalancers`, `bgpPeers`, `singleNode`, `startAsLeader`, and
 Use `bgpConfig.peers` for BGP peers; the legacy single `bgpPeerConfig` form is
 also accepted and normalized into the runtime peer list.
 
+### Kubernetes leader election timing
+
+Leader-election durations are specified in whole seconds. For Kubernetes
+leader election, `leaseDuration` must be greater than `renewDeadline`, and
+`renewDeadline` must be greater than `retryPeriod` multiplied by client-go's
+`JitterFactor` of 1.2. All three values must be positive. The defaults are 15,
+10, and 2 seconds respectively.
+
+The corresponding CLI flags are `--leaseDuration`, `--leaseRenewDuration`, and
+`--leaseRetry`. The runtime configuration keys are `leaseDuration`,
+`renewDeadline`, and `retryPeriod`.
+
 ## Features
 
 Kube-Vip was originally created to provide a HA solution for the Kubernetes control plane, over time it has evolved to incorporate that same functionality into Kubernetes service type [load-balancers](https://kubernetes.io/docs/concepts/services-networking/service/#loadbalancer).
