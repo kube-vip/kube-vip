@@ -109,7 +109,6 @@ func findWorkingKubernetesAddress(localAddress, configPath string, inCluster boo
 		log.Debug("[k8s client] testing", "address", ips[x].String())
 		c, err := NewRestConfig(configPath, inCluster, net.JoinHostPort(ips[x].String(), "6443"))
 		if err != nil {
-			log.Error("failed to create k8s REST config", "err", err)
 			errs = errors.Join(errs, err)
 			continue
 		}
@@ -117,7 +116,6 @@ func findWorkingKubernetesAddress(localAddress, configPath string, inCluster boo
 		c.Timeout = 2 * time.Second
 		k, err := NewClientset(c)
 		if err != nil {
-			log.Error("failed to create k8s clientset", "err", err)
 			errs = errors.Join(errs, err)
 			continue
 		}
