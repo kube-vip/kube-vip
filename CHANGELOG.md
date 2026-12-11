@@ -92,6 +92,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - wireguard.go now manages a complete wireguard interface on the current network namespace
 - manager_wireguard.go uses the new wireguard.go implementation
 
+## [v1.3.0](https://github.com/kube-vip/kube-vip/releases/tag/v1.3.0) - 2026-10-16
+
+### Changed
+
+- Restrict shared Service VIPs to Services with `externalTrafficPolicy: Cluster`
+  and require a common lease when per-Service leader election is enabled.
+  See the [shared Service VIP upgrade checklist](README.md#upgrading-deployments-that-share-service-vips).
+
 ## [v1.0.1] - Previous Release
 
 ### Previous changes
