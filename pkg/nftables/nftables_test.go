@@ -1,9 +1,12 @@
 package nftables
 
 import (
+	"bytes"
+	"net"
 	"testing"
 
 	googlenftables "github.com/google/nftables"
+	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
 )
 
@@ -227,4 +230,59 @@ func destinationPortSetID(t *testing.T, rule *googlenftables.Rule) (uint32, bool
 	}
 
 	return 0, false
+}
+
+func TestMultiTargetDNATLookupsUseTargetIndex(t *testing.T) {
+	exprs := multiTargetDNATExprs("wg0", 6, 80, 3, "dnat_svc", false)
+
+	indexReg := uint32(0)
+	lookups := map[string]uint32{}
+	for _, e := range exprs {
+		switch e := e.(type) {
+		case *expr.Numgen:
+			indexReg = e.Register
+		case *expr.Lookup:
+			if indexReg == 0 || e.SourceRegister != indexReg {
+				t.Fatalf("lookup %q reads register %d, which no longer holds the numgen target index", e.SetName, e.SourceRegister)
+			}
+			lookups[e.SetName] = e.DestRegister
+			if e.DestRegister == indexReg {
+				indexReg = 0 // the target index is clobbered from here on
+			}
+		}
+	}
+
+	if got, ok := lookups["dnat_svc"]; !ok || got != 1 {
+		t.Fatalf("address lookup dest register = %d (found %t), want 1", got, ok)
+	}
+	if got, ok := lookups["dnat_svc_ports"]; !ok || got != 2 {
+		t.Fatalf("port lookup dest register = %d (found %t), want 2", got, ok)
+	}
+}
+
+func TestBuildDNATMapElementsUsesMatchingNativeKeys(t *testing.T) {
+	targets := []parsedDNATTarget{
+		{ip: net.ParseIP("10.244.0.10"), port: 8080},
+		{ip: net.ParseIP("10.244.0.11"), port: 9090},
+		{ip: net.ParseIP("10.244.0.12"), port: 7070},
+	}
+
+	addrElems, portElems := buildDNATMapElements(targets, false)
+	if len(addrElems) != len(targets) || len(portElems) != len(targets) {
+		t.Fatalf("got %d addr and %d port elements, want %d each", len(addrElems), len(portElems), len(targets))
+	}
+
+	for i, target := range targets {
+		wantKey := binaryutil.NativeEndian.PutUint32(uint32(i))
+		if !bytes.Equal(addrElems[i].Key, wantKey) {
+			t.Fatalf("addr element %d key = %x, want %x", i, addrElems[i].Key, wantKey)
+		}
+		if !bytes.Equal(portElems[i].Key, wantKey) {
+			t.Fatalf("port element %d key = %x, want %x", i, portElems[i].Key, wantKey)
+		}
+		wantPort := binaryutil.BigEndian.PutUint16(target.port)
+		if !bytes.Equal(portElems[i].Val, wantPort) {
+			t.Fatalf("port element %d val = %x, want %x", i, portElems[i].Val, wantPort)
+		}
+	}
 }
