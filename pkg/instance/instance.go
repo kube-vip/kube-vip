@@ -732,7 +732,7 @@ func (instance *Instance) startDHCP(ctx context.Context, index int, backoffAttem
 			}
 		}
 
-		log.Info("new macvlan interface", "interface", interfaceName, "hardware address", hwaddr)
+		log.Info("new macvlan interface", "interface", interfaceName, "hardware address", hwaddr.String())
 		mac := &netlink.Macvlan{
 			LinkAttrs: netlink.LinkAttrs{
 				Name:         interfaceName,
