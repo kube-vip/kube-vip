@@ -722,10 +722,13 @@ func (instance *Instance) startDHCP(ctx context.Context, index int, backoffAttem
 	if err != nil {
 		log.Info("creating new macvlan interface for DHCP", "interface", interfaceName)
 
-		hwaddr, err := net.ParseMAC(instance.DHCPInterfaceHwaddr)
-		if instance.DHCPInterfaceHwaddr != "" && err != nil {
-			return err
-		} else if hwaddr == nil {
+		var hwaddr net.HardwareAddr
+		if instance.DHCPInterfaceHwaddr != "" {
+			hwaddr, err = net.ParseMAC(instance.DHCPInterfaceHwaddr)
+			if err != nil {
+				return err
+			}
+		} else {
 			hwaddr, err = net.ParseMAC(vip.GenerateMac())
 			if err != nil {
 				return err
@@ -759,6 +762,9 @@ func (instance *Instance) startDHCP(ctx context.Context, index int, backoffAttem
 		}
 	} else {
 		log.Info("Using existing macvlan interface for DHCP", "interface", interfaceName)
+	}
+	if len(iface.HardwareAddr) == 0 {
+		return fmt.Errorf("DHCP interface %q has no hardware address", interfaceName)
 	}
 
 	var initRebootFlag bool
