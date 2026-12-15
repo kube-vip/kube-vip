@@ -23,6 +23,9 @@ func NewNDPResponder(ifaceName string) (*NdpResponder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get interface %q: %w", ifaceName, err)
 	}
+	if len(iface.HardwareAddr) == 0 {
+		return nil, fmt.Errorf("interface %q has no hardware address", ifaceName)
+	}
 
 	// Use link-local address as the source IPv6 address for NDP communications.
 	conn, _, err := ndp.Listen(iface, ndp.LinkLocal)
