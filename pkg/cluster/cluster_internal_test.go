@@ -43,12 +43,14 @@ func (l *recordingLabeler) RemoveLabel(map[string]string) error {
 type stubNetwork struct {
 	ip            string
 	deleteIPCalls int
+	releaseCalls  int
 }
 
 func (s *stubNetwork) AddIP(bool, bool, ...int) (bool, error) { return false, nil }
 func (s *stubNetwork) AddRoute(bool) (bool, error)            { return false, nil }
 func (s *stubNetwork) ReplaceRoute() error                    { return nil }
 func (s *stubNetwork) DeleteIP() (bool, error)                { s.deleteIPCalls++; return true, nil }
+func (s *stubNetwork) ReleaseAddressMetric()                  { s.releaseCalls++ }
 func (s *stubNetwork) DeleteRoute() error                     { return nil }
 func (s *stubNetwork) UpdateRoutes() (bool, error)            { return false, nil }
 func (s *stubNetwork) IsSet() (*netlink.Addr, error)          { return nil, nil }
@@ -95,6 +97,9 @@ func TestCleanupVIPRetainsSharedVIPWithOneSiblingLeft(t *testing.T) {
 
 	if netA.deleteIPCalls != 0 {
 		t.Fatalf("cleanupVIP deleted the shared VIP while a sibling was still registered")
+	}
+	if netA.releaseCalls != 1 {
+		t.Fatalf("cleanupVIP released the VIP address metric %d times, want 1", netA.releaseCalls)
 	}
 }
 

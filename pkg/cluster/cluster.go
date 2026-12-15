@@ -294,6 +294,9 @@ func (cluster *Cluster) cleanupServiceVIPs(c *kubevip.Config, done chan struct{}
 // ownClaims is the number of ARP claims the caller may still hold itself.
 func (cluster *Cluster) cleanupVIP(c *kubevip.Config, network vip.Network, ownClaims int) {
 	if c.EnableARP && cluster.arpMgr.Count(network.ARPName()) > ownClaims {
+		// The remaining owner deletes the address, so only give up this
+		// network's share of the VIP address metric.
+		network.ReleaseAddressMetric()
 		return
 	}
 
