@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Read `kube-vip.io/egress-internal` as a boolean, ignoring surrounding spaces and case, so `"false"` (or `"0"`, `"f"`) disables the internal nftables egress implementation instead of selecting it when `egressWithNftables` is off. An unset or empty value still leaves it off, and a value that is not a boolean still turns it on.
+- Return an error instead of panicking with a nil pointer dereference when control-plane address detection (`cp_detect`, `--autodetectcp`) cannot build a client from the kubeconfig, and report the error of every address when no local API server address works instead of `[<nil>]`.
+- Return a nonzero exit status from `kube-vip manifest rbac` when configuration fails, and keep the help text out of stdout so it is not piped into `kubectl apply`.
+- Keep the BGP router ID looked up from `bgp_routerinterface` when `bgp_routerid` is present but empty, as in manifests generated without `--bgpRouterID`. Since v1.3.0 the empty value cleared it and the BGP server failed to start with `invalid router-id format`. `bgp_routerinterface` is now only looked up when no router ID is set.
 - Return a nonzero exit status from `kube-vip kubeadm init` when configuration or manifest generation fails, and keep the help text out of stdout so it is not written into the static Pod manifest. Fixes #1899.
 - Treat a kubeconfig path that cannot be stat'ed (permission denied, a parent that is not a directory) as missing instead of panicking with a nil pointer dereference when choosing the Kubernetes client configuration. Fixes #1901.
 - Start per-Service leader election for opted-in endpointless Cluster Services even when no endpoint object exists. Refs #1886.
@@ -35,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Optional placement of per-Service Leases, so Service VIPs spread evenly across nodes instead of piling up on the node with the fastest write path to the API server. With `svc_election_placement` (`--servicesElectionPlacement`), every instance publishes a member Lease (`kubevip-member-<node>`) listing the Service Leases it campaigns for and leads. The member with the lowest node name assigns each Lease that nobody leads to the candidate leading the fewest, and only that node may take it. Leases that are led are never moved, and any candidate may take a Lease that stays free for one lease duration. Kubernetes leader election only; off by default. Refs #877.
+- Accept an IPv6 address in the per-peer `mpbgp_ipv6` option of `bgp_peers` / `--bgppeers` when it is enclosed in square brackets (e.g. `mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]`), like the address of the peer. The `mpbgp_ipv6` environment variable and `mpbgpIPv6` in the configuration file accept the square brackets too. Before, the colons in the address were read as field separators, which cut the address short, dropped any BFD options that followed it, or failed with an unrelated BFD configuration error. A per-peer address without square brackets, empty or unbalanced square brackets (in any of the three places), or more fields than a peer has are now rejected with an error, so a configuration that was silently cut short before now fails to load.
 - BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)) support in BGP mode, so BGP sessions and routes can be monitored from a BMP station. Fixes #1605.
   - Reports Peer Up and Peer Down notifications for every BGP session and, by default, the control plane and Service VIP routes kube-vip advertises (`local-rib`, [RFC 9069](https://www.rfc-editor.org/rfc/rfc9069))
   - Optional periodic Statistics Reports for each established session
@@ -91,6 +96,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated signal handlers in manager_arp.go, manager_bgp.go, manager_wireguard.go, and manager_table.go to use switch statement pattern for handling multiple signals (SIGUSR1, SIGINT, SIGTERM)
 - wireguard.go now manages a complete wireguard interface on the current network namespace
 - manager_wireguard.go uses the new wireguard.go implementation
+
+## [v1.3.0](https://github.com/kube-vip/kube-vip/releases/tag/v1.3.0) - 2026-10-16
+
+### Changed
+
+- Restrict shared Service VIPs to Services with `externalTrafficPolicy: Cluster`
+  and require a common lease when per-Service leader election is enabled.
+  See the [shared Service VIP upgrade checklist](README.md#upgrading-deployments-that-share-service-vips).
 
 ## [v1.0.1] - Previous Release
 

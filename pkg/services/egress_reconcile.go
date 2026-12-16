@@ -51,7 +51,7 @@ type egressRetry struct {
 }
 
 func (p *Processor) usesInternalEgress(svc *v1.Service) bool {
-	return svc.Annotations[kubevip.EgressInternal] != "" || p.config.EgressWithNftables
+	return kubevip.EgressInternalEnabled(svc.Annotations, p.config.EgressWithNftables)
 }
 
 func (p *Processor) egressEndpointAnnotation(svc *v1.Service) string {

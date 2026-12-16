@@ -16,7 +16,6 @@ func Teardown(podIP, vipIP, namespace, serviceUUID string, annotations map[strin
 	destinationPorts := annotations[kubevip.EgressDestinationPorts]
 	deniedNetworks := annotations[kubevip.EgressDeniedNetworks]
 	allowedNetworks := annotations[kubevip.EgressAllowedNetworks]
-	internalEgress := annotations[kubevip.EgressInternal]
 
 	protocol := iptables.ProtocolIPv4
 	if utils.IsIPv6(podIP) {
@@ -24,7 +23,7 @@ func Teardown(podIP, vipIP, namespace, serviceUUID string, annotations map[strin
 	}
 
 	// Use the internal egress implementation
-	if internalEgress != "" || useNftables {
+	if kubevip.EgressInternalEnabled(annotations, useNftables) {
 		return nftables.DeleteSNATFromAllTables(serviceUUID)
 	}
 
