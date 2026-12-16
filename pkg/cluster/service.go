@@ -39,6 +39,11 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 
 	loadbalancers := []*loadbalancer.IPVSLoadBalancer{}
 
+	var timing healthCheckTimingSettings
+	if c.EnableBGP && c.ControlPlaneHealthCheck.Address != "" {
+		timing = healthCheckTiming(c, kubevip.BGPImmediateWithdrawThreshold)
+	}
+
 	for i := range cluster.Network {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -78,7 +83,18 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 			if c.ControlPlaneHealthCheck.Address != "" {
 				// The health check loop owns route advertisement/withdrawal when configured.
 				wg.Go(func() {
-					cluster.bgpHealthCheckLoop(ctx, c, bgpServer, network)
+					startLog := func() {
+						log.Info("Starting BGP health check",
+							"address", c.ControlPlaneHealthCheck.Address,
+							"cidr", network.CIDR(),
+							"period", timing.period,
+							"timeout", cluster.healthCheckHTTPClient.Timeout,
+							"threshold", timing.threshold,
+							"gateVIP", c.ControlPlaneHealthCheck.GateVIP,
+						)
+					}
+					callbacks := bgpHealthCheckCallbacks(ctx, c, bgpServer, network, startLog)
+					cluster.healthCheckLoop(ctx, c, callbacks, timing)
 				})
 			} else {
 				// Lets advertise the VIP over BGP, the host needs to be passed using CIDR notation.
@@ -138,186 +154,9 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 	}
 
 	if c.EnableRoutingTable {
-		backendMapV4 := backend.Map{}
-		backendMapV6 := backend.Map{}
-
-		// ControlPlaneHealthCheck.Address (HTTP) takes precedence, then an
-		// explicitly configured KubernetesAddr (static-pod deployments point
-		// it at the local API server, whose loopback listener is often the
-		// only certificate-valid local endpoint), then the Node's addresses.
-		// The HTTP/override check answers "is the local API server healthy"
-		// for every VIP family, regardless of the transport family of the
-		// address itself, which is why it is registered in both maps.
-		var entry backend.Backend
-		if c.ControlPlaneHealthCheck.Address != "" {
-			entry, err = backend.New(&backend.Config{
-				Type:    backend.HTTP,
-				Address: c.ControlPlaneHealthCheck.Address,
-				Client:  cluster.healthCheckHTTPClient,
-			})
-			if err != nil {
-				killFunc()
-				return fmt.Errorf("failed to create HTTP backend: %w", err)
-			}
-		} else if c.KubernetesAddr != "" {
-			entry, err = backend.New(&backend.Config{
-				Type:           backend.Discovery,
-				Address:        c.KubernetesAddr,
-				Port:           c.Port,
-				KubeConfigPath: c.K8sConfigFile,
-			})
-			if err != nil {
-				log.Error("failed to create Discovery backend, falling back to node addresses", "err", err)
-				entry = nil
-			}
+		if err := cluster.rtHealthCheck(ctx, c, em, killFunc); err != nil {
+			return fmt.Errorf("routing table health check failed: %w", err)
 		}
-
-		if entry != nil {
-			backendMapV4.Add(&backend.Entry{Backend: entry})
-			backendMapV6.Add(&backend.Entry{Backend: entry})
-			log.Info("registered backend", "type", entry.Key().Type, "address", entry.Address(), "port", entry.Port())
-		} else {
-			ips := []string{}
-			if c.NodeName != "" {
-				if ips, err = getNodeIPs(ctx, c.NodeName, em.KubernetesClient); err != nil && !apierrors.IsNotFound(err) {
-					log.Error("failed to get IP of control-plane node", "err", err)
-				}
-			}
-
-			tmpBackends := []backend.Backend{}
-			for _, ip := range ips {
-				b, err := backend.New(&backend.Config{
-					Type:           backend.Discovery,
-					Address:        ip,
-					Port:           c.Port,
-					KubeConfigPath: c.K8sConfigFile,
-				})
-				if err != nil {
-					log.Error("failed to create backend", "address", ip, "port", c.Port, "err", err)
-					continue
-				}
-				tmpBackends = append(tmpBackends, b)
-			}
-
-			if len(tmpBackends) == 0 {
-				ips = []string{}
-				if !utils.IsIPv6(cluster.Network[0].IP()) {
-					ips = append(ips, "127.0.0.1")
-				} else {
-					ips = append(ips, "::1")
-				}
-
-				log.Info("no valid IP address found for node - will fallback to use localhost address", "addresses", ips)
-
-				for _, ip := range ips {
-					b, err := backend.New(&backend.Config{
-						Type:           backend.Discovery,
-						Address:        ip,
-						Port:           c.Port,
-						KubeConfigPath: c.K8sConfigFile,
-					})
-					if err != nil {
-						log.Error("failed to create backend", "address", ip, "port", c.Port, "err", err)
-					} else {
-						tmpBackends = append(tmpBackends, b)
-					}
-				}
-			}
-
-			for _, b := range tmpBackends {
-				if utils.IsIPv6(b.Address()) {
-					backendMapV6.Add(&backend.Entry{Backend: b})
-				} else {
-					backendMapV4.Add(&backend.Entry{Backend: b})
-				}
-				log.Info("registered Discovery health-check backend", "address", b.Address(), "port", b.Port())
-			}
-		}
-
-		if len(backendMapV4) == 0 && len(backendMapV6) == 0 {
-			killFunc()
-			return errors.New("no backends were added, restarting kube-vip")
-		}
-
-		backend.Watch(ctx, c.BackendHealthCheckInterval, func() {
-			for i := range cluster.Network {
-				network := cluster.Network[i]
-				networkIP := network.IP()
-
-				backendMap := backendMapV4
-				if utils.IsIPv6(networkIP) {
-					backendMap = backendMapV6
-				}
-
-				log.Debug("current ip to process", "ip", networkIP)
-
-				for _, status := range backendMap {
-					entry := status.Backend
-					healthy, err := entry.Check(ctx)
-					if err != nil {
-						log.Error("error checking backend", "address", entry.Address(), "port", entry.Port(), "err", err)
-					}
-					if healthy {
-						// Normal VIP addition with precheck, use skipDAD=false for normal DAD process
-						_, err = network.AddIP(true, false)
-						if err != nil {
-							log.Error("error adding address", "err", err)
-						}
-						if !status.Healthy {
-							log.Info("added backend", "ip", network.IP())
-						}
-
-						err = cluster.routeMgr.Add(c.NodeName, network, true, false)
-						if err != nil && !errors.Is(err, fs.ErrExist) && !errors.Is(err, syscall.ESRCH) {
-							log.Warn(err.Error())
-						} else if err == nil && !status.Healthy {
-							log.Info("added route", "route", network.PrepareRoute())
-						} else if err == nil || errors.Is(err, fs.ErrExist) {
-							// Re-assert the route on every healthy cycle: routing daemons
-							// (e.g. zebra) can miss the single netlink event for the route,
-							// leaving it unadvertised even though it exists in the kernel.
-							// RouteReplace is idempotent and regenerates that event.
-							if replaceErr := network.ReplaceRoute(); replaceErr != nil {
-								log.Warn("re-asserting route", "err", replaceErr)
-							} else {
-								log.Debug("re-asserted route", "route", network.PrepareRoute())
-							}
-						}
-
-						status.Healthy = true
-						break
-					}
-					status.Healthy = false
-				}
-
-				deleteAddress := true
-				for _, status := range backendMap {
-					entry := status.Backend
-					log.Debug("entry", "address", entry.Address(), "port", entry.Port(), "healthy", status.Healthy)
-					if status.Healthy {
-						deleteAddress = false
-						break
-					}
-				}
-
-				if deleteAddress {
-					err = cluster.routeMgr.Delete(c.NodeName, network)
-					if err != nil {
-						log.Warn("deleting route", "err", err)
-					}
-
-					deleted, err := network.DeleteIP()
-					if err != nil {
-						log.Error("error deleting IP", "err", err)
-						killFunc()
-						return
-					}
-					if deleted {
-						log.Info("deleted address", "IP", network.IP(), "interface", network.Interface())
-					}
-				}
-			}
-		})
 	}
 
 	if c.EnableBGP {
@@ -327,110 +166,208 @@ func (cluster *Cluster) StartVipService(ctx context.Context, c *kubevip.Config, 
 	return nil
 }
 
-// bgpHealthCheckLoop announces the VIP route while the control plane is healthy.
-// With ControlPlaneHealthCheck.GateVIP it also adds the VIP before announcing and
-// removes it once the route is withdrawn. On shutdown it withdraws the route but keeps the VIP.
-func (cluster *Cluster) bgpHealthCheckLoop(ctx context.Context, c *kubevip.Config, bgpServer bgp.BGPManager, network vip.Network) {
-	period := time.Duration(c.ControlPlaneHealthCheck.PeriodSeconds) * time.Second
-	vipCIDR := network.CIDR()
+func (cluster *Cluster) rtHealthCheck(ctx context.Context, c *kubevip.Config, em *election.Manager, killFunc func()) error {
+	backendMapV4 := backend.Map{}
+	backendMapV6 := backend.Map{}
 
-	consecutiveFailures := 0
-	routeAnnounced := false
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
-
-	log.Info("Starting BGP health check",
-		"address", c.ControlPlaneHealthCheck.Address,
-		"cidr", vipCIDR,
-		"period", period,
-		"timeout", cluster.healthCheckHTTPClient.Timeout,
-		"threshold", c.ControlPlaneHealthCheck.FailureThreshold,
-		"gateVIP", c.ControlPlaneHealthCheck.GateVIP,
-	)
-
-	b, err := backend.New(&backend.Config{
-		Type:    backend.HTTP,
-		Address: c.ControlPlaneHealthCheck.Address,
-		Client:  cluster.healthCheckHTTPClient,
-	})
-	if err != nil {
-		log.Error("failed to create BGP healthcheck backend", "err", err)
-		return
+	// ControlPlaneHealthCheck.Address (HTTP) takes precedence, then an
+	// explicitly configured KubernetesAddr (static-pod deployments point
+	// it at the local API server, whose loopback listener is often the
+	// only certificate-valid local endpoint), then the Node's addresses.
+	// The HTTP/override check answers "is the local API server healthy"
+	// for every VIP family, regardless of the transport family of the
+	// address itself, which is why it is registered in both maps.
+	var entry backend.Backend
+	if c.ControlPlaneHealthCheck.Address != "" {
+		var err error
+		entry, err = backend.New(&backend.Config{
+			Type:    backend.HTTP,
+			Address: c.ControlPlaneHealthCheck.Address,
+			Client:  cluster.healthCheckHTTPClient,
+		})
+		if err != nil {
+			killFunc()
+			return fmt.Errorf("failed to create HTTP backend: %w", err)
+		}
+	} else if c.KubernetesAddr != "" {
+		var err error
+		entry, err = backend.New(&backend.Config{
+			Type:           backend.Discovery,
+			Address:        c.KubernetesAddr,
+			Port:           c.Port,
+			KubeConfigPath: c.K8sConfigFile,
+		})
+		if err != nil {
+			log.Error("failed to create Discovery backend, falling back to node addresses", "err", err)
+			entry = nil
+		}
 	}
 
-	for {
-		healthy, healthErr := b.Check(ctx)
-		if healthy {
-			consecutiveFailures = 0
-			if !routeAnnounced {
-				log.Info("BGP health check passed, announcing route", "cidr", vipCIDR)
-				var err error
-				// The VIP must be in place before the route attracts traffic to it.
-				if c.ControlPlaneHealthCheck.GateVIP {
-					var added bool
-					// Call AddIP with precheck=false so it always adds the VIP and sets up
-					// its firewall rules (nftables or iptables), even when the VIP is
-					// already on the interface. With precheck=true, AddIP returns early if
-					// the VIP is already there. If a previous attempt added the VIP but
-					// failed to set up the firewall rules, the retry would skip them and we
-					// would announce the route without them. Both steps are idempotent, so
-					// repeating them is safe.
-					added, err = network.AddIP(false, false)
-					if added {
-						log.Info("BGP health check: added VIP", "address", network.IP())
-					}
+	if entry != nil {
+		backendMapV4.Add(&backend.Entry{Backend: entry})
+		backendMapV6.Add(&backend.Entry{Backend: entry})
+		log.Info("registered backend", "type", entry.Key().Type, "address", entry.Address(), "port", entry.Port())
+	} else {
+		ips := []string{}
+		if c.NodeName != "" {
+			var err error
+			if ips, err = getNodeIPs(ctx, c.NodeName, em.KubernetesClient); err != nil && !apierrors.IsNotFound(err) {
+				log.Error("failed to get IP of control-plane node", "err", err)
+			}
+		}
+
+		tmpBackends := []backend.Backend{}
+		for _, ip := range ips {
+			b, err := backend.New(&backend.Config{
+				Type:           backend.Discovery,
+				Address:        ip,
+				Port:           c.Port,
+				KubeConfigPath: c.K8sConfigFile,
+			})
+			if err != nil {
+				log.Error("failed to create backend", "address", ip, "port", c.Port, "err", err)
+				continue
+			}
+			tmpBackends = append(tmpBackends, b)
+		}
+
+		if len(tmpBackends) == 0 {
+			ips = []string{}
+			if !utils.IsIPv6(cluster.Network[0].IP()) {
+				ips = append(ips, "127.0.0.1")
+			} else {
+				ips = append(ips, "::1")
+			}
+
+			log.Info("no valid IP address found for node - will fallback to use localhost address", "addresses", ips)
+
+			for _, ip := range ips {
+				b, err := backend.New(&backend.Config{
+					Type:           backend.Discovery,
+					Address:        ip,
+					Port:           c.Port,
+					KubeConfigPath: c.K8sConfigFile,
+				})
+				if err != nil {
+					log.Error("failed to create backend", "address", ip, "port", c.Port, "err", err)
+				} else {
+					tmpBackends = append(tmpBackends, b)
 				}
-				if err == nil {
-					err = bgpServer.AddHost(ctx, vipCIDR, c.NodeName)
+			}
+		}
+
+		for _, b := range tmpBackends {
+			if utils.IsIPv6(b.Address()) {
+				backendMapV6.Add(&backend.Entry{Backend: b})
+			} else {
+				backendMapV4.Add(&backend.Entry{Backend: b})
+			}
+			log.Info("registered Discovery health-check backend", "address", b.Address(), "port", b.Port())
+		}
+	}
+
+	if len(backendMapV4) == 0 && len(backendMapV6) == 0 {
+		killFunc()
+		return errors.New("no backends were added, restarting kube-vip")
+	}
+
+	interval := time.Duration(c.BackendHealthCheckInterval) * time.Second
+	err := backend.Watch(ctx, interval, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		for i := range cluster.Network {
+			network := cluster.Network[i]
+			networkIP := network.IP()
+
+			backendMap := backendMapV4
+			if utils.IsIPv6(networkIP) {
+				backendMap = backendMapV6
+			}
+
+			log.Debug("current ip to process", "ip", networkIP)
+
+			for _, status := range backendMap {
+				entry := status.Backend
+				err := entry.Check(ctx)
+				if ctx.Err() != nil {
+					// Shutdown interrupted the check. That says nothing about the backend, so leave the VIP and route as they are.
+					return ctx.Err()
 				}
 				if err != nil {
-					log.Error("BGP health check: failed to announce route", "cidr", vipCIDR, "err", err)
+					log.Error("error checking backend", "address", entry.Address(), "port", entry.Port(), "err", err)
 				} else {
-					routeAnnounced = true
-				}
-			}
-		} else if ctx.Err() == nil {
-			// If the context was cancelled, the check failed because it was interrupted
-			// and we don't know whether the API server is healthy, so we skip the failure
-			// threshold check. This handles shutdown, where we don't want to remove the
-			// VIP. The ctx.Done() case below withdraws the route.
-			consecutiveFailures++
-			if healthErr != nil {
-				log.Warn("BGP health check failed", "address", c.ControlPlaneHealthCheck.Address, "consecutive", consecutiveFailures, "err", healthErr)
-			}
-			if consecutiveFailures >= c.ControlPlaneHealthCheck.FailureThreshold && routeAnnounced {
-				log.Warn("BGP health check threshold reached, withdrawing route", "failureThreshold", c.ControlPlaneHealthCheck.FailureThreshold, "cidr", vipCIDR)
-				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
-					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
-				} else {
-					routeAnnounced = false
-				}
-			}
-			// If the route is not announced, this is either because we just
-			// reached the consecutive failure threshold and we just removed the
-			// route or because this is the first check after starting the
-			// program. On either case, if the healthcheck failed, we want to
-			// remove the VIP. DeleteIP is idempotent.
-			if c.ControlPlaneHealthCheck.GateVIP && !routeAnnounced {
-				if deleted, err := network.DeleteIP(); err != nil {
-					log.Error("BGP health check: failed to remove VIP", "address", network.IP(), "err", err)
-				} else if deleted {
-					log.Info("BGP health check: removed VIP", "address", network.IP())
-				}
-			}
-		}
+					// Normal VIP addition with precheck, use skipDAD=false for normal DAD process
+					_, err = network.AddIP(true, false)
+					if err != nil {
+						log.Error("error adding address", "err", err)
+					}
+					if !status.Healthy {
+						log.Info("added backend", "ip", network.IP())
+					}
 
-		select {
-		case <-ctx.Done():
-			if routeAnnounced {
-				if err := bgpServer.DelHost(ctx, vipCIDR, c.NodeName); err != nil {
-					log.Error("BGP health check: failed to withdraw route", "cidr", vipCIDR, "err", err)
+					err = cluster.routeMgr.Add(c.NodeName, network, true, false)
+					if err != nil && !errors.Is(err, fs.ErrExist) && !errors.Is(err, syscall.ESRCH) {
+						log.Warn(err.Error())
+					} else if err == nil && !status.Healthy {
+						log.Info("added route", "route", network.PrepareRoute())
+					} else if err == nil || errors.Is(err, fs.ErrExist) {
+						// Re-assert the route on every healthy cycle: routing daemons
+						// (e.g. zebra) can miss the single netlink event for the route,
+						// leaving it unadvertised even though it exists in the kernel.
+						// RouteReplace is idempotent and regenerates that event.
+						if replaceErr := network.ReplaceRoute(); replaceErr != nil {
+							log.Warn("re-asserting route", "err", replaceErr)
+						} else {
+							log.Debug("re-asserted route", "route", network.PrepareRoute())
+						}
+					}
+
+					status.Healthy = true
+					break
+				}
+				status.Healthy = false
+			}
+
+			deleteAddress := true
+			for _, status := range backendMap {
+				entry := status.Backend
+				log.Debug("entry", "address", entry.Address(), "port", entry.Port(), "healthy", status.Healthy)
+				if status.Healthy {
+					deleteAddress = false
+					break
 				}
 			}
-			return
-		case <-ticker.C:
+
+			if deleteAddress {
+				err := cluster.routeMgr.Delete(c.NodeName, network)
+				if err != nil {
+					log.Warn("deleting route", "err", err)
+				}
+
+				deleted, err := network.DeleteIP()
+				if err != nil {
+					log.Error("error deleting IP", "err", err)
+					killFunc()
+					return fmt.Errorf("failed to delete IP %s: %w", networkIP, err)
+				}
+				if deleted {
+					log.Info("deleted address", "IP", network.IP(), "interface", network.Interface())
+				}
+			}
 		}
+		return nil
+	}, true)
+
+	// Watch returns ctx.Err() on a normal shutdown. Any other error is a real failure,
+	// even if ctx is already cancelled: a failed DeleteIP calls killFunc, which cancels
+	// the context, before the tick returns its error.
+	if err != nil && !errors.Is(err, ctx.Err()) {
+		return fmt.Errorf("failed to watch backends: %w", err)
 	}
+
+	return nil
 }
 
 func getNodeIPs(ctx context.Context, nodename string, client *kubernetes.Clientset) ([]string, error) {
