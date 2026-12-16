@@ -35,7 +35,8 @@ func (l *gatedLock) Get(ctx context.Context) (*resourcelock.LeaderElectionRecord
 }
 
 func (l *gatedLock) Create(ctx context.Context, ler resourcelock.LeaderElectionRecord) error {
-	if !l.allow() {
+	// The holder recreates a Lease that was deleted under it without asking.
+	if l.lastHolder() != l.Identity() && !l.allow() {
 		return errNotTarget
 	}
 	if err := l.Interface.Create(ctx, ler); err != nil {

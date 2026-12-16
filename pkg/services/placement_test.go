@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kube-vip/kube-vip/pkg/election"
+	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -122,7 +123,19 @@ func TestPlacerDropsAnAssignmentOnceLedOrWithdrawn(t *testing.T) {
 }
 
 // A Lease held by an instance that is not a member looks free but cannot be taken. It must not
-// weigh on its target for ever.
+// weigh on its target for ever, and once its holder is gone it must not wait for a target.
+func TestPlacementConfigMemberLeaseName(t *testing.T) {
+	for _, tt := range []struct{ instance, want string }{
+		{"", "kubevip-member-node-1"},
+		{"edge", "kubevip-member-edge-node-1"},
+		{"Edge_LB", "kubevip-member-edge-lb-node-1"},
+	} {
+		if got := placementConfigFor(&kubevip.Config{NodeName: "node-1", InstanceName: tt.instance}).member; got != tt.want {
+			t.Errorf("member Lease for instance %q = %q, want %q", tt.instance, got, tt.want)
+		}
+	}
+}
+
 func TestPlacerParksALeaseItsTargetDoesNotTake(t *testing.T) {
 	p := newPlacer(0, 10*time.Second)
 	now := time.Now()
@@ -134,8 +147,8 @@ func TestPlacerParksALeaseItsTargetDoesNotTake(t *testing.T) {
 	}
 	a.campaigning, b.campaigning = []string{stuck, next}, []string{stuck, next}
 	got := p.assign(now.Add(10*time.Second), []placementMember{a, b})
-	if _, assigned := got[stuck]; assigned {
-		t.Fatalf("still assigned after the timeout: %v", got)
+	if got[stuck] != placementAnyCandidate {
+		t.Fatalf("target after the timeout = %q, want it open to any candidate", got[stuck])
 	}
 	if got[next] != "a" {
 		t.Fatalf("target of the next Lease = %q, want a: the stuck Lease must no longer count", got[next])
@@ -151,12 +164,39 @@ type placementCluster struct {
 	client *fake.Clientset
 	views  map[string]*placementView
 
-	mu      sync.Mutex
-	holders map[string]string
+	mu        sync.Mutex
+	holders   map[string]string
+	campaigns map[string]*placementCampaign // node + " " + key
+}
+
+// join starts a campaign for key on node and remembers it for lead.
+func (c *placementCluster) join(node, key string) *placementCampaign {
+	campaign := c.views[node].campaign(key)
+	c.mu.Lock()
+	c.campaigns[node+" "+key] = campaign
+	c.mu.Unlock()
+	return campaign
+}
+
+func (c *placementCluster) joinAll(keys ...string) {
+	for node := range c.views {
+		for _, key := range keys {
+			c.join(node, key)
+		}
+	}
+}
+
+// lead reports that node's campaign for key leads.
+func (c *placementCluster) lead(node, key string) {
+	c.mu.Lock()
+	campaign := c.campaigns[node+" "+key]
+	c.mu.Unlock()
+	campaign.setLeading(true)
 }
 
 func newPlacementCluster(t *testing.T, nodes ...string) *placementCluster {
-	c := &placementCluster{t: t, client: fake.NewClientset(), views: map[string]*placementView{}, holders: map[string]string{}}
+	c := &placementCluster{t: t, client: fake.NewClientset(), views: map[string]*placementView{}, holders: map[string]string{},
+		campaigns: map[string]*placementCampaign{}}
 	for _, node := range nodes {
 		c.start(node)
 	}
@@ -197,11 +237,14 @@ func (c *placementCluster) step(keys []string) {
 				continue
 			}
 			c.mu.Lock()
-			if _, held := c.holders[key]; !held {
+			_, held = c.holders[key]
+			if !held {
 				c.holders[key] = node
-				v.setLeading(key, true)
 			}
 			c.mu.Unlock()
+			if !held {
+				c.lead(node, key)
+			}
 		}
 	}
 }
@@ -241,9 +284,7 @@ func TestPlacementSpreadsServicesCreatedOneByOne(t *testing.T) {
 	keys := placementKeys(9)
 	start := time.Now()
 	for i, key := range keys {
-		for _, v := range c.views {
-			v.campaign(key)
-		}
+		c.joinAll(key)
 		count := c.settle(keys[:i+1])
 		lowest, highest := len(keys), 0
 		for _, node := range []string{"a", "b", "c"} {
@@ -262,11 +303,7 @@ func TestPlacementSpreadsServicesCreatedOneByOne(t *testing.T) {
 func TestPlacementSpreadsServicesCreatedTogether(t *testing.T) {
 	c := newPlacementCluster(t, "a", "b", "c")
 	keys := placementKeys(6)
-	for _, v := range c.views {
-		for _, key := range keys {
-			v.campaign(key)
-		}
-	}
+	c.joinAll(keys...)
 	if count, want := c.settle(keys), map[string]int{"a": 2, "b": 2, "c": 2}; !maps.Equal(count, want) {
 		t.Fatalf("nodes lead %v, want %v", count, want)
 	}
@@ -275,11 +312,7 @@ func TestPlacementSpreadsServicesCreatedTogether(t *testing.T) {
 func TestPlacementHandsALostNodesLeasesToTheLeastLoaded(t *testing.T) {
 	c := newPlacementCluster(t, "a", "b", "c")
 	keys := placementKeys(6)
-	for _, v := range c.views {
-		for _, key := range keys {
-			v.campaign(key)
-		}
-	}
+	c.joinAll(keys...)
 	c.settle(keys)
 
 	// a shuts down: its electors release its Leases and its member Lease goes.
@@ -416,18 +449,16 @@ func TestPlacementFallbackCountsFromWhenTheLeaseWasLastLed(t *testing.T) {
 	// b and c already lead one Lease each, so a is the target of the new one.
 	for i, v := range []*placementView{b, cc} {
 		own := fmt.Sprintf("default/kubevip-own-%d", i)
-		v.campaign(own)
+		campaign := v.campaign(own)
 		c.eventually("the node gets its own Lease", func() bool { return v.allow(own) })
-		v.setLeading(own, true)
+		campaign.setLeading(true)
 	}
-	for _, v := range c.views {
-		v.campaign(key)
-	}
+	c.joinAll(key)
 	c.eventually("a is the target", func() bool { return a.allow(key) })
 	if b.allow(key) || cc.allow(key) {
 		t.Fatal("a non-target was let in")
 	}
-	a.setLeading(key, true)
+	c.lead("a", key)
 	time.Sleep(placementTestLease + 200*time.Millisecond) // longer than the fallback
 
 	// a goes away. b becomes the placer and hands the Lease to one of b and c.
@@ -436,5 +467,46 @@ func TestPlacementFallbackCountsFromWhenTheLeaseWasLastLed(t *testing.T) {
 	c.eventually("the Lease has a new target", func() bool { return b.allow(key) || cc.allow(key) })
 	if b.allow(key) && cc.allow(key) {
 		t.Fatal("both remaining nodes may take the Lease: the fallback used a refusal from before it was led")
+	}
+}
+
+// A Service update or an endpoint flap starts a new campaign for a Lease while the previous one
+// is still releasing it. What the old campaign reports afterwards must not undo the new one.
+func TestPlacementOldCampaignCannotUndoItsReplacement(t *testing.T) {
+	c := newPlacementCluster(t, "a")
+	v := c.views["a"]
+	key := "default/kubevip-svc"
+	old := v.campaign(key)
+	c.eventually("the only candidate becomes the target", func() bool { return v.allow(key) })
+	old.setLeading(true)
+
+	replacement := v.campaign(key)
+	old.setLeading(false)
+	old.withdraw()
+	c.eventually("the replacement may take the Lease", func() bool { return v.allow(key) })
+	replacement.setLeading(true)
+
+	// client-go reports OnStartedLeading from its own goroutine, possibly after the campaign ended.
+	replacement.withdraw()
+	replacement.setLeading(true)
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.leading[key] || len(v.campaigning) != 0 {
+		t.Fatalf("after the last campaign ended: leading=%t campaigning=%v", v.leading[key], v.campaigning)
+	}
+}
+
+// A Lease held by an instance without placement is opened to any candidate, so that candidates
+// take it as soon as that holder is gone.
+func TestPlacementOpensALeaseItsTargetCannotTake(t *testing.T) {
+	c := newPlacementCluster(t, "a", "b")
+	key := "default/kubevip-svc"
+	c.joinAll(key)
+	a, b := c.views["a"], c.views["b"]
+	c.eventually("a is the target", func() bool { return a.allow(key) })
+	// Nobody reports leading: the Lease is held outside placement.
+	c.eventually("both may take it once the placer gave up", func() bool { return a.allow(key) && b.allow(key) })
+	if !b.waitPlaced(context.Background(), key) {
+		t.Fatal("waitPlaced() = false for an open Lease")
 	}
 }

@@ -64,6 +64,9 @@ func TestGatedLockBlocksTakingOnly(t *testing.T) {
 	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "a"}); err != nil {
 		t.Fatalf("renewing a held lease: %v", err)
 	}
+	if err := lock.Create(ctx, resourcelock.LeaderElectionRecord{HolderIdentity: "a"}); err != nil {
+		t.Fatalf("recreating a held lease that was deleted: %v", err)
+	}
 	if err := lock.Update(ctx, resourcelock.LeaderElectionRecord{}); err != nil {
 		t.Fatalf("releasing a held lease: %v", err)
 	}

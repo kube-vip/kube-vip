@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
@@ -44,6 +45,8 @@ const (
 	// placementSettle is long enough for the instances that become candidates on the same
 	// endpoint event to publish it before the placer chooses among them.
 	placementSettle = 500 * time.Millisecond
+	// placementAnyCandidate is the target of a Lease the placer gave up on.
+	placementAnyCandidate = "*"
 )
 
 type placementConfig struct {
@@ -58,7 +61,9 @@ func placementConfigFor(c *kubevip.Config) placementConfig {
 	cfg := placementConfig{node: c.NodeName, member: placementMemberPrefix + c.NodeName, namespace: c.Namespace,
 		leaseDuration: time.Duration(c.LeaseDuration) * time.Second, settle: placementSettle}
 	if c.InstanceName != "" {
-		cfg.member = placementMemberPrefix + c.InstanceName + "-" + c.NodeName
+		// An instance name may hold upper case and '_', a Lease name may not.
+		instance := strings.ReplaceAll(strings.ToLower(c.InstanceName), "_", "-")
+		cfg.member = placementMemberPrefix + instance + "-" + c.NodeName
 	}
 	if cfg.namespace == "" {
 		cfg.namespace = metav1.NamespaceSystem
@@ -89,7 +94,7 @@ type placer struct {
 	timeout time.Duration
 	seen    map[string]time.Time           // Lease key -> first time it had a candidate
 	pending map[string]placementAssignment // assigned, not yet reported as led
-	parked  map[string]bool                // target did not take it in time: left to the fallback
+	parked  map[string]bool                // target did not take it in time: open to any candidate
 }
 
 func newPlacer(settle, timeout time.Duration) *placer {
@@ -98,7 +103,9 @@ func newPlacer(settle, timeout time.Duration) *placer {
 }
 
 // assign returns the target of every free Lease. Free Leases are handed out in name order, each
-// to its candidate with the fewest Leases led or pending; ties go to the lower node name.
+// to its candidate with the fewest Leases led or pending; ties go to the lower node name. A Lease
+// its target did not take is opened to any candidate: an instance without placement may hold
+// it, and when that instance goes the Lease must not wait for a target.
 func (p *placer) assign(now time.Time, members []placementMember) map[string]string {
 	load := map[string]int{}
 	led := map[string]bool{}
@@ -156,9 +163,12 @@ func (p *placer) assign(now time.Time, members []placementMember) map[string]str
 		p.pending[key] = placementAssignment{node: target, at: now}
 		load[target]++
 	}
-	targets := make(map[string]string, len(p.pending))
+	targets := make(map[string]string, len(p.pending)+len(p.parked))
 	for key, a := range p.pending {
 		targets[key] = a.node
+	}
+	for key := range p.parked {
+		targets[key] = placementAnyCandidate
 	}
 	return targets
 }
@@ -177,10 +187,12 @@ type placementView struct {
 	now     func() time.Time
 	started time.Time
 	cancel  context.CancelFunc
+	stopped atomic.Bool
 	wg      sync.WaitGroup
 	dirty   chan struct{}
 
 	mu          sync.Mutex
+	current     map[string]*placementCampaign
 	campaigning map[string]time.Time // Lease key -> when the candidacy was published (zero: not yet)
 	leading     map[string]bool
 	observed    map[string]memberObservation // member Lease name -> last change seen
@@ -193,7 +205,7 @@ type placementView struct {
 func newPlacementView(client kubernetes.Interface, cfg placementConfig) *placementView {
 	ctx, cancel := context.WithCancel(context.Background())
 	v := &placementView{cfg: cfg, client: client, now: time.Now, cancel: cancel, dirty: make(chan struct{}, 1),
-		campaigning: map[string]time.Time{}, leading: map[string]bool{}, observed: map[string]memberObservation{},
+		current: map[string]*placementCampaign{}, campaigning: map[string]time.Time{}, leading: map[string]bool{}, observed: map[string]memberObservation{},
 		free: map[string]time.Time{}}
 	v.started = v.now()
 	v.members = coordinationinformers.NewFilteredLeaseInformer(client, cfg.namespace, 0, cache.Indexers{},
@@ -207,8 +219,9 @@ func newPlacementView(client kubernetes.Interface, cfg placementConfig) *placeme
 	return v
 }
 
-// stop ends the view and releases the member Lease, so nothing is placed on this node.
+// stop ends the view and clears the holder of the member Lease, so nothing is placed on this node.
 func (v *placementView) stop() {
+	v.stopped.Store(true)
 	v.cancel()
 	v.wg.Wait()
 }
@@ -267,30 +280,58 @@ func splitLeaseKeys(s string) []string {
 	return strings.Split(s, ",")
 }
 
-// campaign announces that this instance campaigns for a Lease. The returned func withdraws it.
-func (v *placementView) campaign(key string) (done func()) {
+// placementCampaign is one run of the election for a Lease on this instance. A Lease can have a
+// new campaign before the previous one has finished releasing, so what a campaign reports only
+// counts while it is the current one for its Lease.
+type placementCampaign struct {
+	view *placementView
+	key  string
+}
+
+// campaign announces that this instance campaigns for a Lease.
+func (v *placementView) campaign(key string) *placementCampaign {
+	c := &placementCampaign{view: v, key: key}
 	v.mu.Lock()
-	v.campaigning[key] = time.Time{}
+	v.current[key] = c
+	if _, announced := v.campaigning[key]; !announced {
+		v.campaigning[key] = time.Time{}
+	}
 	delete(v.leading, key)
 	delete(v.free, key)
 	v.mu.Unlock()
 	v.markDirty()
-	return func() {
-		v.mu.Lock()
-		delete(v.campaigning, key)
-		delete(v.leading, key)
-		delete(v.free, key)
-		v.mu.Unlock()
-		v.markDirty()
-	}
+	return c
 }
 
-func (v *placementView) setLeading(key string, leading bool) {
+// withdraw ends the candidacy, unless a newer campaign for the Lease has taken over.
+func (c *placementCampaign) withdraw() {
+	v := c.view
 	v.mu.Lock()
+	if v.current[c.key] != c {
+		v.mu.Unlock()
+		return
+	}
+	delete(v.current, c.key)
+	delete(v.campaigning, c.key)
+	delete(v.leading, c.key)
+	delete(v.free, c.key)
+	v.mu.Unlock()
+	v.markDirty()
+}
+
+// setLeading reports whether this campaign leads its Lease. client-go calls OnStartedLeading
+// in its own goroutine, so it can arrive after the campaign has ended: then it is ignored.
+func (c *placementCampaign) setLeading(leading bool) {
+	v := c.view
+	v.mu.Lock()
+	if v.current[c.key] != c {
+		v.mu.Unlock()
+		return
+	}
 	if leading {
-		v.leading[key] = true
+		v.leading[c.key] = true
 	} else {
-		delete(v.leading, key)
+		delete(v.leading, c.key)
 	}
 	v.mu.Unlock()
 	v.markDirty()
@@ -449,7 +490,7 @@ func (v *placementView) allow(key string) bool {
 		delete(v.free, key)
 		return false
 	}
-	if d.target == v.cfg.node {
+	if d.target == v.cfg.node || d.target == placementAnyCandidate {
 		return true
 	}
 	since, waiting := v.free[key]
@@ -526,7 +567,7 @@ func (v *placementView) publish(ctx context.Context) error {
 // write creates or updates the member Lease. An empty holder releases it.
 func (v *placementView) write(ctx context.Context, holder string, campaigning, leading, targets []string) error {
 	leases := v.client.CoordinationV1().Leases(v.cfg.namespace)
-	now := metav1.NewMicroTime(time.Now())
+	now := metav1.NewMicroTime(v.now())
 	seconds := int32(15)
 	if s := v.cfg.leaseDuration / time.Second; s >= 1 && s <= math.MaxInt32 {
 		seconds = int32(s)
@@ -568,6 +609,8 @@ func (p *Processor) placementView() *placementView {
 	}
 	p.placementOnce.Do(func() {
 		switch {
+		case !p.config.EnableServicesElection && !p.config.PerServiceElectionOnDemand:
+			log.Warn("(svcs) Service Lease placement needs per-service election, ignoring it")
 		case p.config.LeaderElectionType != "" && p.config.LeaderElectionType != "kubernetes":
 			log.Warn("(svcs) Service Lease placement needs Kubernetes leader election, ignoring it",
 				"leaderElectionType", p.config.LeaderElectionType)
@@ -577,6 +620,9 @@ func (p *Processor) placementView() *placementView {
 			p.placement = newPlacementView(p.clientSet, placementConfigFor(p.config))
 		}
 	})
+	if p.placement == nil || p.placement.stopped.Load() {
+		return nil
+	}
 	return p.placement
 }
 

@@ -115,20 +115,21 @@ func (a *electionAdapter) ScheduleRestart(ctx context.Context, delay time.Durati
 // that tells the view when it leads. withdraw ends the candidacy.
 func placedCampaign(view *placementView, run *election.RunConfig) (placed *election.RunConfig, withdraw func()) {
 	key := run.LeaseID.NamespacedName()
+	campaign := view.campaign(key)
 	started, stopped := run.OnStartedLeading, run.OnStoppedLeading
 	gated := *run
 	gated.Allow = func() bool { return view.allow(key) }
 	gated.OnStartedLeading = func(leaderCtx context.Context) {
-		view.setLeading(key, true)
+		campaign.setLeading(true)
 		if started != nil {
 			started(leaderCtx)
 		}
 	}
 	gated.OnStoppedLeading = func() {
-		view.setLeading(key, false)
+		campaign.setLeading(false)
 		if stopped != nil {
 			stopped()
 		}
 	}
-	return &gated, view.campaign(key)
+	return &gated, campaign.withdraw
 }
