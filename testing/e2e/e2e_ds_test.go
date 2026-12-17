@@ -488,7 +488,12 @@ var _ = Describe("kube-vip ARP/NDP broadcast neighbor when deployed as a regular
 func testDS(ctx context.Context, manifestValues *e2e.KubevipManifestValues, client kubernetes.Interface, family, clusterName string) {
 
 	createTestDS(ctx, client, dsNamespace, dsName, 1)
-	defer removeTestDS(ctx, client, dsNamespace, dsName, 1)
+	passed := false
+	defer func() {
+		if passed {
+			removeTestDS(ctx, client, dsNamespace, dsName, 1)
+		}
+	}()
 
 	cpEnable, err := strconv.ParseBool(manifestValues.ControlPlaneEnable)
 	Expect(err).ToNot(HaveOccurred())
@@ -673,6 +678,8 @@ func testDS(ctx context.Context, manifestValues *e2e.KubevipManifestValues, clie
 			time.Sleep(time.Second)
 		}
 	}
+
+	passed = true
 }
 
 func testEndpoints(ctx context.Context, manifestValues *e2e.KubevipManifestValues,
