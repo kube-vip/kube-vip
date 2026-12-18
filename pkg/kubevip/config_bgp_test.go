@@ -134,6 +134,41 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "BFD multihop with port",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;true;4784"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true, BFDPort: 4784},
+			},
+		},
+		{
+			name: "BFD multihop, default port",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;true"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true},
+			},
+		},
+		{
+			name: "BFD multihop follows peer multihop",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true},
+			},
+		},
+		{
+			name: "BFD single-hop on multihop peer",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;false"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+			},
+		},
+		{
+			name: "BFD port, multihop left empty",
+			args: args{config: "192.168.0.10:65000::false:::true;300;300;3;;3785"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3785},
+			},
+		},
+		{
 			name: "IPv6 bracketed, with password and multihop",
 			args: args{config: "[fd00:100:64::2]:65000:secret:true"},
 			wantBgpPeers: []BGPPeer{
@@ -173,6 +208,26 @@ func TestParseBGPPeerConfig(t *testing.T) {
 		{
 			name:    "Unsupported parameter",
 			args:    args{config: "1.2.3.4:65000;unknown=value"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD invalid multihop",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;maybe"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD invalid port",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;abc"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD port out of range",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;65536"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD port zero",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;0"},
 			wantErr: true,
 		},
 		{

@@ -65,7 +65,8 @@ func (b *Server) AddPeer(ctx context.Context, peer kubevip.BGPPeer) (err error) 
 			DesiredMinimumTxInterval: peer.BFDTransmitInterval,
 			RequiredMinimumReceive:   peer.BFDReceiveInterval,
 			DetectionMultiplier:      peer.BFDDetectMultiplier,
-			Port:                     3784, // TODO: Should this be configurable??
+			Multihop:                 peer.BFDMultihop,
+			Port:                     uint32(peer.BFDPort),
 		}
 	}
 
