@@ -81,6 +81,12 @@ import (
 // }
 
 func TestFindWorkingKubernetesAddressReturnsConfigError(t *testing.T) {
+	// client-go replaces an empty kubeconfig with the in-cluster config when
+	// the test runs in a pod (for example in CI), which hides the kubeconfig
+	// error. Clear the service host so that fallback is not possible.
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	t.Setenv("KUBERNETES_SERVICE_PORT", "")
+
 	// The test server's certificate lists 127.0.0.1 and ::1.
 	server := httptest.NewTLSServer(http.NotFoundHandler())
 	defer server.Close()
