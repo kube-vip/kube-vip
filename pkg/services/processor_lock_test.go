@@ -13,6 +13,7 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/instance"
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
+	"github.com/kube-vip/kube-vip/pkg/node"
 	"github.com/kube-vip/kube-vip/pkg/servicecontext"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
@@ -22,10 +23,11 @@ import (
 )
 
 type testLabeler struct {
-	addErr    error
-	addErrors []error
-	addCalls  int
-	removeErr error
+	addErr      error
+	addErrors   []error
+	addCalls    int
+	removeErr   error
+	removeCalls int
 }
 
 func TestServiceSnapshotsAreDetached(t *testing.T) {
@@ -61,6 +63,7 @@ func (l *testLabeler) AddLabel(map[string]string) error {
 }
 
 func (l *testLabeler) RemoveLabel(map[string]string) error {
+	l.removeCalls++
 	return l.removeErr
 }
 
@@ -780,6 +783,9 @@ func TestAddServiceCleansUpAfterConfigurationFailure(t *testing.T) {
 	if got := processor.findServiceInstance(service); got != nil {
 		t.Fatal("configuration failure left a partial instance tracked")
 	}
+	if nodeLabelClaimed(processor, uid) {
+		t.Fatal("failed label addition kept its node label claim")
+	}
 }
 
 func TestAddServiceTreatsContextLossBeforeConfigurationAsNormalCompletion(t *testing.T) {
@@ -905,7 +911,7 @@ func TestStaleActivationCleanupPreservesReplacementInstance(t *testing.T) {
 	}
 }
 
-func TestDeleteServiceKeepsInstanceWhenLabelRemovalFails(t *testing.T) {
+func TestDeleteServiceReleasesInstanceWhenLabelRemovalFails(t *testing.T) {
 	uid := types.UID("service-a")
 	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{
 		UID: uid, Name: "service-a", Namespace: "default",
@@ -922,9 +928,158 @@ func TestDeleteServiceKeepsInstanceWhenLabelRemovalFails(t *testing.T) {
 	if err := processor.deleteService(context.Background(), uid, nil); err == nil {
 		t.Fatal("deleteService() error = nil, want label removal error")
 	}
-	if got := processor.findServiceInstance(service); got != serviceInstance {
-		t.Fatal("failed deletion removed the Service instance, preventing cleanup retry")
+	if got := processor.findServiceInstance(service); got != nil {
+		t.Fatal("failed label removal kept the released Service instance tracked")
 	}
+}
+
+type blockingLabeler struct {
+	removing chan struct{}
+	release  chan struct{}
+}
+
+func (l *blockingLabeler) AddLabel(map[string]string) error { return nil }
+
+func (l *blockingLabeler) RemoveLabel(map[string]string) error {
+	close(l.removing)
+	<-l.release
+	return errors.New("node patch timed out")
+}
+
+func TestDeleteServiceRemovesLabelOutsideCleanupLock(t *testing.T) {
+	serviceA := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "service-a", Name: "service-a", Namespace: "default"}}
+	serviceB := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "service-b", Name: "service-b", Namespace: "default"}}
+	labeler := &blockingLabeler{removing: make(chan struct{}), release: make(chan struct{})}
+	processor := &Processor{
+		serviceLock: newTestServiceLocks(),
+		config:      &kubevip.Config{},
+		ServiceInstances: []*instance.Instance{
+			{ServiceUID: serviceA.UID, ServiceSnapshot: serviceA, LabelAdded: true},
+			{ServiceUID: serviceB.UID, ServiceSnapshot: serviceB},
+		},
+		nodeLabelManager: labeler,
+	}
+	initializeTestElectionCoordinators(processor)
+
+	deletedA := make(chan error, 1)
+	go func() { deletedA <- processor.deleteService(context.Background(), serviceA.UID, nil) }()
+	select {
+	case <-labeler.removing:
+	case <-time.After(time.Second):
+		t.Fatal("deleteService() did not remove the label of service-a")
+	}
+
+	deletedB := make(chan error, 1)
+	go func() { deletedB <- processor.deleteService(context.Background(), serviceB.UID, nil) }()
+	select {
+	case err := <-deletedB:
+		if err != nil {
+			t.Fatalf("deleteService(service-b) error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("hanging label removal of service-a blocked the release of service-b")
+	}
+
+	close(labeler.release)
+	if err := <-deletedA; err == nil {
+		t.Fatal("deleteService(service-a) error = nil, want label removal error")
+	}
+}
+
+func TestDeleteServiceSkipsLabelRemovalDuringShutdown(t *testing.T) {
+	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "service-a", Name: "service-a", Namespace: "default"}}
+	labeler := &blockingLabeler{removing: make(chan struct{}), release: make(chan struct{})}
+	defer close(labeler.release)
+	processor := &Processor{
+		serviceLock: newTestServiceLocks(),
+		config:      &kubevip.Config{},
+		ServiceInstances: []*instance.Instance{
+			{ServiceUID: service.UID, ServiceSnapshot: service, LabelAdded: true},
+		},
+		nodeLabelManager: labeler,
+	}
+	initializeTestElectionCoordinators(processor)
+	processor.BeginShutdown()
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- processor.deleteService(context.Background(), service.UID, nil) }()
+	select {
+	case err := <-deleted:
+		if err != nil {
+			t.Fatalf("deleteService() error = %v", err)
+		}
+	case <-labeler.removing:
+		t.Fatal("deleteService() waited on node label removal during shutdown")
+	case <-time.After(time.Second):
+		t.Fatal("deleteService() blocked during shutdown")
+	}
+	if got := processor.findServiceInstance(service); got != nil {
+		t.Fatal("shutdown teardown kept the Service instance tracked")
+	}
+}
+
+func TestDeleteServiceKeepsLabelOfRecreatedService(t *testing.T) {
+	newProcessor := func(labels node.Labeler) (*Processor, *v1.Service, *v1.Service) {
+		deleted := &v1.Service{ObjectMeta: metav1.ObjectMeta{UID: "deleted", Name: "service-a", Namespace: "default"}}
+		recreated := deleted.DeepCopy()
+		recreated.UID = "recreated"
+		processor := &Processor{
+			serviceLock: newTestServiceLocks(),
+			config:      &kubevip.Config{},
+			ServiceInstances: []*instance.Instance{
+				{ServiceUID: deleted.UID, ServiceSnapshot: deleted, LabelAdded: true},
+			},
+			nodeLabelManager: labels,
+		}
+		initializeTestElectionCoordinators(processor)
+		return processor, deleted, recreated
+	}
+
+	t.Run("label claimed before the removal is kept", func(t *testing.T) {
+		labels := &testLabeler{}
+		processor, deleted, recreated := newProcessor(labels)
+		claimTestNodeLabels(t, processor, recreated.UID, generateLabelsFromService(recreated))
+
+		if err := processor.deleteService(context.Background(), deleted.UID, nil); err != nil {
+			t.Fatalf("deleteService() error = %v", err)
+		}
+		if labels.removeCalls != 0 {
+			t.Fatalf("label removals = %d, want 0 while the recreated Service claims the label", labels.removeCalls)
+		}
+	})
+
+	t.Run("claim waits for an in-flight removal", func(t *testing.T) {
+		labels := &blockingLabeler{removing: make(chan struct{}), release: make(chan struct{})}
+		processor, deleted, recreated := newProcessor(labels)
+		removed := make(chan error, 1)
+		go func() { removed <- processor.deleteService(context.Background(), deleted.UID, nil) }()
+		select {
+		case <-labels.removing:
+		case <-time.After(time.Second):
+			t.Fatal("deleteService() did not remove the label of the deleted Service")
+		}
+
+		claimed := make(chan struct{})
+		go func() {
+			claimTestNodeLabels(t, processor, recreated.UID, generateLabelsFromService(recreated))
+			close(claimed)
+		}()
+		select {
+		case <-claimed:
+			t.Fatal("recreated Service claimed its label during the removal of the deleted Service")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(labels.release)
+		select {
+		case <-claimed:
+		case <-time.After(time.Second):
+			t.Fatal("label claim stayed blocked after the removal completed")
+		}
+		if err := <-removed; err == nil {
+			t.Fatal("deleteService() error = nil, want label removal error")
+		}
+	})
 }
 
 func TestDeleteServiceInstanceDoesNotDeleteReplacement(t *testing.T) {
@@ -1016,11 +1171,11 @@ func TestDeleteTrackedServiceReturnsPersistentCleanupFailure(t *testing.T) {
 	if err := processor.deleteTrackedService(service); err == nil {
 		t.Fatal("deleteTrackedService() error = nil, want cleanup failure")
 	}
-	if got := processor.findServiceInstance(service); got == nil {
-		t.Fatal("persistent cleanup failure removed the Service instance")
+	if got := processor.findServiceInstance(service); got != nil {
+		t.Fatal("failed label removal kept the released Service instance tracked")
 	}
-	if got, err := processor.getServiceContext(uid); err != nil || got != svcCtx {
-		t.Fatalf("failed cleanup did not retain its context for retry: got %v, err %v", got, err)
+	if got, err := processor.getServiceContext(uid); err != nil || got != nil {
+		t.Fatalf("released Service retained its context after label failure: got %v, err %v", got, err)
 	}
 	if processor.leaseMgr.Get(leaseID) != nil {
 		t.Fatal("failed cleanup left the retired lease available to a replacement")
@@ -1032,9 +1187,6 @@ func TestDeleteTrackedServiceReturnsPersistentCleanupFailure(t *testing.T) {
 	labeler.removeErr = nil
 	if err := processor.deleteTrackedService(service); err != nil {
 		t.Fatalf("deleteTrackedService() retry error = %v", err)
-	}
-	if got := processor.findServiceInstance(service); got != nil {
-		t.Fatal("retry did not remove the Service instance")
 	}
 }
 
