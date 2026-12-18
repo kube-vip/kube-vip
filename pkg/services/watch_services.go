@@ -145,22 +145,10 @@ func (p *Processor) ServicesWatcher(ctx context.Context, serviceFunc Callback, f
 		log.Warn("skipping kube-vip address recovery", "err", err)
 	}
 
-	// Use a restartable watcher, as this should help in the event of etcd or timeout issues
-	rw, err := watchtools.NewRetryWatcherWithContext(ctx, serviceRetryWatcherInitialResourceVersion, &cache.ListWatch{
-		WatchFuncWithContext: func(watchCtx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-			if opts.ResourceVersion == serviceRetryWatcherInitialResourceVersion {
-				opts.ResourceVersion = ""
-			}
-			return utils.WatchWithAuthRetry(watchCtx, func(ctx context.Context) (watch.Interface, error) {
-				return p.rwClientSet.CoreV1().Services(p.config.ServiceNamespace).Watch(ctx, opts)
-			})
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("error creating services watcher: %s", err.Error())
-	}
-
-	d, err := debouncer.New(rw.ResultChan(), p.config.DebounceTime)
+	// Successive restartable watchers feed one channel, so a terminal watch
+	// error relists instead of stopping the Service workers and their Leases.
+	events := make(chan watch.Event)
+	d, err := debouncer.New(events, p.config.DebounceTime)
 	if err != nil {
 		return fmt.Errorf("failed to create debouncer for endpoints event: %w", err)
 	}
@@ -172,11 +160,17 @@ func (p *Processor) ServicesWatcher(ctx context.Context, serviceFunc Callback, f
 		if d != nil {
 			d.Stop()
 		}
-		rw.Stop()
 		eventQueue.Wait()
 		wg.Wait()
 	}()
 	defer cancelWatcher(nil)
+
+	wg.Go(func() {
+		defer close(events)
+		if err := p.relayServiceEvents(watcherCtx, events); err != nil {
+			cancelWatcher(err)
+		}
+	})
 
 	wg.Go(func() {
 		if d != nil {
@@ -190,11 +184,10 @@ func (p *Processor) ServicesWatcher(ctx context.Context, serviceFunc Callback, f
 		if d != nil {
 			d.Stop()
 		}
-		rw.Stop()
 		p.Stop()
 	})
 
-	ch := rw.ResultChan()
+	var ch <-chan watch.Event = events
 	if d != nil {
 		ch = d.Output()
 	}
@@ -222,13 +215,6 @@ func (p *Processor) ServicesWatcher(ctx context.Context, serviceFunc Callback, f
 					cancelWatcher(err)
 				}
 			})
-		case watch.Bookmark:
-			// Un-used
-		case watch.Error:
-			log.Error("Error attempting to watch Kubernetes services")
-			watchErr := utils.WatchError(event.Object)
-			log.Error("services", "err", watchErr)
-			return utils.WrapPanicError(watchErr, "service watch failed")
 		default:
 		}
 	}
@@ -241,6 +227,78 @@ func (p *Processor) ServicesWatcher(ctx context.Context, serviceFunc Callback, f
 	}
 	log.Warn("Stopping watching services for type: LoadBalancer in all namespaces")
 	return utils.NewPanicError("service watch channel closed unexpectedly")
+}
+
+// relayServiceEvents tracks the forwarded Service set; a relist emits Deleted
+// for Services removed while the watch was down and the current set, then
+// resumes watching from the List resourceVersion.
+func (p *Processor) relayServiceEvents(ctx context.Context, events chan<- watch.Event) error {
+	client := p.rwClientSet.CoreV1().Services(p.config.ServiceNamespace)
+	listWatch := &cache.ListWatch{
+		WatchFuncWithContext: func(watchCtx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+			if opts.ResourceVersion == serviceRetryWatcherInitialResourceVersion {
+				opts.ResourceVersion = ""
+			}
+			return utils.GoneAsWatchError(utils.WatchWithAuthRetry(watchCtx, func(ctx context.Context) (watch.Interface, error) {
+				return client.Watch(ctx, opts)
+			}))
+		},
+	}
+	known := make(map[types.UID]*v1.Service)
+	observe := func(event watch.Event) {
+		if svc, ok := event.Object.(*v1.Service); ok {
+			if event.Type == watch.Deleted {
+				delete(known, svc.UID)
+			} else {
+				known[svc.UID] = svc
+			}
+		}
+	}
+	send := func(event watch.Event) error {
+		observe(event)
+		select {
+		case events <- event:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	start := func(relist bool) (watch.Interface, error) {
+		resourceVersion := serviceRetryWatcherInitialResourceVersion
+		if relist {
+			list, err := client.List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return nil, err
+			}
+			listed := make(map[types.UID]bool, len(list.Items))
+			for i := range list.Items {
+				listed[list.Items[i].UID] = true
+			}
+			for uid, svc := range known {
+				if !listed[uid] {
+					if err := send(watch.Event{Type: watch.Deleted, Object: svc}); err != nil {
+						return nil, err
+					}
+				}
+			}
+			for i := range list.Items {
+				eventType := watch.Added
+				if known[list.Items[i].UID] != nil {
+					eventType = watch.Modified
+				}
+				if err := send(watch.Event{Type: eventType, Object: &list.Items[i]}); err != nil {
+					return nil, err
+				}
+			}
+			resourceVersion = list.ResourceVersion
+		}
+		rw, err := watchtools.NewRetryWatcherWithContext(ctx, resourceVersion, listWatch)
+		if err != nil {
+			return nil, utils.WrapPanicError(err, "error creating services watcher")
+		}
+		return rw, nil
+	}
+	return relayWatch(ctx, "services", events, start, observe)
 }
 
 func (p *Processor) processServiceEvent(ctx context.Context, event watch.Event, serviceFunc Callback, forcedOnly bool,

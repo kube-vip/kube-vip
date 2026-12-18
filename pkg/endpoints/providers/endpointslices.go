@@ -7,6 +7,7 @@ import (
 	log "log/slog"
 
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
+	"github.com/kube-vip/kube-vip/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,17 +34,48 @@ func NewEndpointslices() Provider {
 
 func (ep *Endpointslices) CreateRetryWatcher(ctx context.Context, clientSet *kubernetes.Clientset,
 	service *v1.Service) (*watchtools.RetryWatcher, error) {
-	labelSelector := metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/service-name": service.Name}}
+	return ep.createRetryWatcher(ctx, clientSet, service, retryWatcherInitialResourceVersion, false)
+}
 
-	labelSelectorString := labels.Set(labelSelector.MatchLabels).String()
+func endpointSliceSelector(service *v1.Service) string {
+	return labels.Set(map[string]string{"kubernetes.io/service-name": service.Name}).String()
+}
 
-	rw, err := watchtools.NewRetryWatcherWithContext(ctx, retryWatcherInitialResourceVersion, &cache.ListWatch{
+// Relist returns the Service's current EndpointSlices and a watcher that
+// resumes from the List resourceVersion.
+func (ep *Endpointslices) Relist(ctx context.Context, clientSet *kubernetes.Clientset,
+	service *v1.Service) ([]runtime.Object, *watchtools.RetryWatcher, error) {
+	list, err := clientSet.DiscoveryV1().EndpointSlices(service.Namespace).List(ctx,
+		metav1.ListOptions{LabelSelector: endpointSliceSelector(service)})
+	if err != nil {
+		return nil, nil, err
+	}
+	objects := make([]runtime.Object, 0, len(list.Items))
+	for i := range list.Items {
+		objects = append(objects, &list.Items[i])
+	}
+	rw, err := ep.createRetryWatcher(ctx, clientSet, service, list.ResourceVersion, true)
+	if err != nil {
+		return nil, nil, utils.WrapPanicError(err, "[%s] relist", ep.label)
+	}
+	return objects, rw, nil
+}
+
+func (ep *Endpointslices) createRetryWatcher(ctx context.Context, clientSet *kubernetes.Clientset,
+	service *v1.Service, resourceVersion string, goneEndsWatch bool) (*watchtools.RetryWatcher, error) {
+	labelSelectorString := endpointSliceSelector(service)
+
+	rw, err := watchtools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{
 		WatchFuncWithContext: func(watchCtx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 			if opts.ResourceVersion == retryWatcherInitialResourceVersion {
 				opts.ResourceVersion = ""
 			}
 			opts.LabelSelector = labelSelectorString
-			return clientSet.DiscoveryV1().EndpointSlices(service.Namespace).Watch(watchCtx, opts)
+			w, err := clientSet.DiscoveryV1().EndpointSlices(service.Namespace).Watch(watchCtx, opts)
+			if goneEndsWatch {
+				return utils.GoneAsWatchError(w, err)
+			}
+			return w, err
 		},
 	})
 	if err != nil {
