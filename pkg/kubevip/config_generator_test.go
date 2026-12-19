@@ -698,3 +698,33 @@ func TestGeneratePodSpecWritesManagerFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestServicesElectionPlacementRoundTrip(t *testing.T) {
+	pod, err := generatePodSpec(&Config{EnableServices: true, EnableServicesElectionPlacement: true, EgressWithNftables: true},
+		"ghcr.io/kube-vip/kube-vip", "v0.0.0", true)
+	if err != nil {
+		t.Fatalf("generatePodSpec() error = %v", err)
+	}
+	found := false
+	for _, env := range pod.Spec.Containers[0].Env {
+		if env.Name == svcElectionPlacement {
+			found = true
+			t.Setenv(env.Name, env.Value)
+		}
+	}
+	if !found {
+		t.Fatalf("%s missing from the generated manifest", svcElectionPlacement)
+	}
+	parsed := Config{}
+	if err := ParseEnvironment(&parsed); err != nil {
+		t.Fatalf("ParseEnvironment() error = %v", err)
+	}
+	if !parsed.EnableServicesElectionPlacement {
+		t.Fatal("placement not enabled from the generated manifest")
+	}
+
+	t.Setenv(svcElectionPlacement, "maybe")
+	if err := ParseEnvironment(&Config{}); err == nil {
+		t.Fatalf("ParseEnvironment() accepted %s=maybe", svcElectionPlacement)
+	}
+}

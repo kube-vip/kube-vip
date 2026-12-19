@@ -93,6 +93,9 @@ func runKubernetesLeaderElectionOrDie(ctx context.Context, run *RunConfig) error
 		},
 	}
 	lock := newAnnotatedLeaseLockWithProvider(baseLock, leaseClient, run.LeaseID.Name(), annotationProvider)
+	if run.Allow != nil {
+		lock = newGatedLock(lock, run.Allow)
+	}
 
 	// start the leader election code loop
 	leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
@@ -146,6 +149,10 @@ type RunConfig struct {
 	LeaseAnnotations map[string]string
 	VIPs             []string
 	VIPsProvider     func() []string
+
+	// Allow, when set, is asked before this member takes a Lease it does not hold. Renewing
+	// and releasing a held Lease never ask. Only the Kubernetes election honours it.
+	Allow func() bool
 
 	// onStartedLeading is called when this member starts leading.
 	OnStartedLeading func(context.Context)

@@ -69,6 +69,8 @@ type Processor struct {
 	serviceLock          *ServiceLock
 	electionCoordinators *serviceelection.Manager
 	electionLoops        sync.Map
+	placementOnce        sync.Once
+	placement            *placementView
 	serviceEgress        sync.Map
 
 	bgpServer *bgp.Server
@@ -799,6 +801,7 @@ func (p *Processor) Stop() {
 // stopped. Callers must first stop the watchers that can start new campaigns.
 func (p *Processor) WaitForElectionCampaigns() {
 	p.electionCoordinators.Wait()
+	p.stopPlacement()
 }
 
 // getServiceContext performs one concurrency-safe svcMap lookup. Callers that
