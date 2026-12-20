@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 
 ### Added
+- Configurable BFD multihop and destination port for BGP peers, as two optional values after the BFD options of `bgp_peers` / `--bgppeers` (e.g. `true;300;300;3;true;4784`) and as `bfdMultihop` / `bfdPort` in the configuration file. Fixes #1905.
 - Accept an IPv6 address in the per-peer `mpbgp_ipv6` option of `bgp_peers` / `--bgppeers` when it is enclosed in square brackets (e.g. `mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]`), like the address of the peer. The `mpbgp_ipv6` environment variable and `mpbgpIPv6` in the configuration file accept the square brackets too. Before, the colons in the address were read as field separators, which cut the address short, dropped any BFD options that followed it, or failed with an unrelated BFD configuration error. A per-peer address without square brackets, empty or unbalanced square brackets (in any of the three places), or more fields than a peer has are now rejected with an error, so a configuration that was silently cut short before now fails to load.
 - BGP Monitoring Protocol (BMP, [RFC 7854](https://www.rfc-editor.org/rfc/rfc7854)) support in BGP mode, so BGP sessions and routes can be monitored from a BMP station. Fixes #1605.
   - Reports Peer Up and Peer Down notifications for every BGP session and, by default, the control plane and Service VIP routes kube-vip advertises (`local-rib`, [RFC 9069](https://www.rfc-editor.org/rfc/rfc9069))
@@ -87,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added support in ipoib interfaces in ARP mode. Fixes #694
 
 ### Changed
+- BFD now defaults to multihop (RFC 5883, port 4784) for multihop BGP peers. Before, BFD was always single-hop on port 3784. Set the BFD multihop option to `false` (`bfdMultihop: false` in the configuration file) to keep single-hop BFD on a multihop peer.
 - BGP mode now honours `enable_leader_election` for services: a single global services leader advertises the service VIPs instead of every node advertising them. Deployments that enabled `enable_leader_election` for the control plane and relied on ECMP/multipath for services must unset it (or switch to `enable_service_election`) to keep the previous datapath. kube-vip logs a warning on startup when this path is taken.
 - Updated signal handlers in manager_arp.go, manager_bgp.go, manager_wireguard.go, and manager_table.go to use switch statement pattern for handling multiple signals (SIGUSR1, SIGINT, SIGTERM)
 - wireguard.go now manages a complete wireguard interface on the current network namespace

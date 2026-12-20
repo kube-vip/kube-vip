@@ -75,6 +75,56 @@ pprofHTTPServer: "127.0.0.1:6060"
 			},
 		},
 		{
+			name: "BFD defaults follow the peer",
+			ext:  ".yaml",
+			content: `bgpConfig:
+  peers:
+    - address: 192.0.2.4
+      as: 65004
+      multiHop: true
+      bfdEnabled: true
+    - address: 192.0.2.5
+      as: 65005
+      multiHop: true
+      bfdEnabled: true
+      bfdMultihop: false
+    - address: 192.0.2.6
+      as: 65006
+      multiHop: true
+`,
+			check: func(t *testing.T, config *Config) {
+				peers := config.BGPConfig.Peers
+				if len(peers) != 3 {
+					t.Fatalf("peers = %#v", peers)
+				}
+				if !peers[0].BFDMultihop || peers[0].BFDPort != 4784 {
+					t.Fatalf("BFD multihop = %t, port = %d, want true, 4784", peers[0].BFDMultihop, peers[0].BFDPort)
+				}
+				if peers[1].BFDMultihop || peers[1].BFDPort != 3784 {
+					t.Fatalf("BFD multihop = %t, port = %d, want false, 3784", peers[1].BFDMultihop, peers[1].BFDPort)
+				}
+				if peers[2].BFDMultihop || peers[2].BFDPort != 0 {
+					t.Fatalf("BFD multihop = %t, port = %d without BFD, want false, 0", peers[2].BFDMultihop, peers[2].BFDPort)
+				}
+			},
+		},
+		{
+			name: "BFD defaults of the standalone peer",
+			ext:  ".yaml",
+			content: `bgpPeerConfig:
+  address: 192.0.2.7
+  as: 65007
+  multiHop: true
+  bfdEnabled: true
+  bfdPort: 4785
+`,
+			check: func(t *testing.T, config *Config) {
+				if len(config.BGPConfig.Peers) != 1 || !config.BGPConfig.Peers[0].BFDMultihop || config.BGPConfig.Peers[0].BFDPort != 4785 {
+					t.Fatalf("standalone peer BFD settings = %#v", config.BGPConfig.Peers)
+				}
+			},
+		},
+		{
 			name: "YAML aliases",
 			ext:  ".yaml",
 			content: `bgpConfig:
