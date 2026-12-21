@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Accept `health_check_port=0`, the documented default that leaves the health check off, instead of failing at startup with `health check port should be > 1024`. `--healthCheckPort=0` and `healthCheckPort: 0` in the configuration file were already accepted, and the environment variable can now turn off a health check port set in the configuration file. Ports from 1 to 1023 are still rejected.
 - Read `kube-vip.io/egress-internal` as a boolean, ignoring surrounding spaces and case, so `"false"` (or `"0"`, `"f"`) disables the internal nftables egress implementation instead of selecting it when `egressWithNftables` is off. An unset or empty value still leaves it off, and a value that is not a boolean still turns it on.
 - Return an error instead of panicking with a nil pointer dereference when control-plane address detection (`cp_detect`, `--autodetectcp`) cannot build a client from the kubeconfig, and report the error of every address when no local API server address works instead of `[<nil>]`.
 - Return a nonzero exit status from `kube-vip manifest rbac` when configuration fails, and keep the help text out of stdout so it is not piped into `kubectl apply`.

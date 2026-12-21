@@ -158,3 +158,40 @@ func TestParseEnvironmentMpbgpIPv6(t *testing.T) {
 		})
 	}
 }
+
+func TestParseEnvironmentHealthCheckPort(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		want    int
+		wantErr bool
+	}{
+		{name: "port", value: "8080", want: 8080},
+		{name: "zero disables the health check", value: "0", want: 0},
+		{name: "empty keeps the configured port", value: "", want: 9090},
+		{name: "privileged port", value: "80", wantErr: true},
+		{name: "negative", value: "-1", wantErr: true},
+		{name: "not a number", value: "http", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(healthCheckPort, tc.value)
+			// An explicitly set variable replaces a value from the configuration file
+			c := &Config{HealthCheckPort: 9090}
+			err := ParseEnvironment(c)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got HealthCheckPort = %d", c.HealthCheckPort)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if c.HealthCheckPort != tc.want {
+				t.Fatalf("HealthCheckPort = %d, want %d", c.HealthCheckPort, tc.want)
+			}
+		})
+	}
+}
