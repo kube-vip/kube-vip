@@ -225,6 +225,9 @@ const (
 	// svcElection enables election per Kubernetes service
 	svcElection = "svc_election"
 
+	// svcElectionPlacement places a Service Lease nobody holds on the candidate node that leads the fewest
+	svcElectionPlacement = "svc_election_placement"
+
 	// svcLeaseName Name of the lease that is used for leader election for services (in arp mode)
 	svcLeaseName = "svc_leasename"
 

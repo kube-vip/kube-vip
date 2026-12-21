@@ -39,6 +39,10 @@ type Config struct {
 	// EnableServicesElection, will enable leaderElection per service
 	EnableServicesElection bool `yaml:"enableServicesElection"`
 
+	// EnableServicesElectionPlacement makes the instances agree on which node takes a Service
+	// Lease that nobody holds: the candidate leading the fewest Leases. Kubernetes election only.
+	EnableServicesElectionPlacement bool `yaml:"enableServicesElectionPlacement"`
+
 	// EnableNodeLabeling, will enable node labeling as it becomes leader
 	EnableNodeLabeling bool `yaml:"enableNodeLabeling"`
 

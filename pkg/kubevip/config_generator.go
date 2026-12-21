@@ -370,6 +370,12 @@ func generatePodSpec(c *Config, image, imageVersion string, inCluster bool) (*co
 			}
 			newEnvironment = append(newEnvironment, svcElection...)
 		}
+		if c.EnableServicesElectionPlacement {
+			newEnvironment = append(newEnvironment, corev1.EnvVar{
+				Name:  svcElectionPlacement,
+				Value: strconv.FormatBool(c.EnableServicesElectionPlacement),
+			})
+		}
 		if c.PerServiceElectionOnDemand {
 			newEnvironment = append(newEnvironment, corev1.EnvVar{
 				Name:  perServiceElectionOnDemand,

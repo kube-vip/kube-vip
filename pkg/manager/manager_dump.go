@@ -105,6 +105,7 @@ func (sm *Manager) dumpServicesSection(ctx context.Context) {
 	fmt.Printf("Services Enabled: %t\n", sm.config.EnableServices)
 	if sm.config.EnableServices {
 		fmt.Printf("Services Election: %t\n", sm.config.EnableServicesElection)
+		fmt.Printf("Services Election Placement: %t\n", sm.config.EnableServicesElectionPlacement)
 		fmt.Printf("Load Balancer Class Only: %t\n", sm.config.LoadBalancerClassOnly)
 		fmt.Printf("Load Balancer Class Name: %s\n", sm.config.LoadBalancerClassName)
 		fmt.Printf("Disable Service Updates: %t\n", sm.config.DisableServiceUpdates)
