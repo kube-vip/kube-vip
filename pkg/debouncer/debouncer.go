@@ -23,6 +23,7 @@ type debouncer struct {
 	output   chan watch.Event
 	stopChan chan any
 	stopOnce sync.Once
+	flushReq chan chan struct{}
 	// events holds event per namespace
 	namespaces   sync.Map
 	debounceTime time.Duration
@@ -74,6 +75,7 @@ func New(input <-chan watch.Event, debounceTime string) (*debouncer, error) {
 		input:        input,
 		output:       make(chan watch.Event),
 		stopChan:     make(chan any),
+		flushReq:     make(chan chan struct{}),
 		debounceTime: dt,
 	}, nil
 }
@@ -87,6 +89,15 @@ func (d *debouncer) Start(ctx context.Context) error {
 		close(d.output)
 	}()
 
+	// Stop() cancels the context too, so it interrupts a flush in progress.
+	wg.Go(func() {
+		select {
+		case <-d.stopChan:
+			cancel()
+		case <-debouncerCtx.Done():
+		}
+	})
+
 	for {
 		select {
 		case <-debouncerCtx.Done():
@@ -95,6 +106,9 @@ func (d *debouncer) Start(ctx context.Context) error {
 		case <-d.stopChan:
 			// return if Stop() was called
 			return nil
+		case done := <-d.flushReq:
+			d.flushAll(debouncerCtx)
+			close(done)
 		case tmp := <-d.input:
 			// event has no type, probably error
 			if tmp.Type == "" {
@@ -155,6 +169,13 @@ func (d *debouncer) Start(ctx context.Context) error {
 				}
 
 				if eventObject == nil {
+					// No pending state to merge with (e.g. the object came from a
+					// relist snapshot that bypassed the debouncer): deliver as is.
+					select {
+					case d.output <- tmp:
+					case <-debouncerCtx.Done():
+						return nil
+					}
 					break processEvent
 				}
 
@@ -172,6 +193,39 @@ func (d *debouncer) Start(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// Flush delivers every pending event to Output and returns once they have
+// been received. Events sent to the input before Flush are included.
+func (d *debouncer) Flush(ctx context.Context) error {
+	done := make(chan struct{})
+	select {
+	case d.flushReq <- done:
+	case <-d.stopChan:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (d *debouncer) flushAll(ctx context.Context) {
+	d.namespaces.Range(func(_, value any) bool {
+		if n, ok := value.(*ns); ok {
+			n.Range(func(_, value any) bool {
+				if o, ok := value.(*object); ok {
+					o.flush(ctx)
+				}
+				return true
+			})
+		}
+		return true
+	})
 }
 
 func (d *debouncer) Stop() {
@@ -212,6 +266,7 @@ type object struct {
 	stopChan chan any
 	stopOnce sync.Once
 	onStop   func()
+	flushReq chan chan struct{}
 }
 
 func newObject(output chan<- watch.Event) *object {
@@ -219,6 +274,7 @@ func newObject(output chan<- watch.Event) *object {
 		input:    make(chan watch.Event),
 		output:   output,
 		stopChan: make(chan any),
+		flushReq: make(chan chan struct{}),
 	}
 }
 
@@ -252,6 +308,22 @@ func (o *object) start(ctx context.Context, debounceTime time.Duration) {
 			last = &tmp
 			// reset the ticker to wait for more events
 			t.Reset(debounceTime)
+		case done := <-o.flushReq:
+			if last != nil {
+				select {
+				case o.output <- *last:
+				case <-ctx.Done():
+					// Nobody may be receiving any more: drop the event so the
+					// deferred send cannot block either.
+					last = nil
+					return
+				}
+				if last.Type == watch.Deleted {
+					o.stop()
+				}
+				last = nil
+			}
+			close(done)
 		case <-t.C:
 			if last != nil {
 				// on tick, if we have an event, send it out
@@ -264,6 +336,22 @@ func (o *object) start(ctx context.Context, debounceTime time.Duration) {
 				last = nil
 			}
 		}
+	}
+}
+
+// flush asks the object's worker to deliver its pending event now.
+func (o *object) flush(ctx context.Context) {
+	done := make(chan struct{})
+	select {
+	case o.flushReq <- done:
+	case <-o.stopChan:
+		return
+	case <-ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
