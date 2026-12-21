@@ -32,6 +32,10 @@ type Server struct {
 	// bmpServers are the BGP Monitoring Protocol stations the server reports to
 	bmpServers []netip.AddrPort
 	bmpPolicy  api.AddBmpRequest_MonitoringPolicy
+
+	// communities and largeCommunities are attached to every advertised path
+	communities      []uint32
+	largeCommunities []*bgp.LargeCommunity
 }
 
 // NewBGPServer takes a configuration and returns a running BGP server instance
@@ -53,16 +57,28 @@ func NewBGPServer(c kubevip.BGPConfig, logLevel log.Level) (b *Server, err error
 		return nil, err
 	}
 
+	communities, err := kubevip.ParseBGPCommunities(c.Communities)
+	if err != nil {
+		return nil, err
+	}
+
+	largeCommunities, err := kubevip.ParseBGPLargeCommunities(c.LargeCommunities)
+	if err != nil {
+		return nil, err
+	}
+
 	bgpLogger := log.Default()
 	lvl := &log.LevelVar{}
 	lvl.Set(logLevel)
 
 	b = &Server{
-		s:          gobgp.NewBgpServer(gobgp.LoggerOption(bgpLogger, lvl)),
-		c:          &c,
-		tracker:    make(map[string]map[string]bool),
-		bmpServers: bmpServers,
-		bmpPolicy:  bmpPolicy,
+		s:                gobgp.NewBgpServer(gobgp.LoggerOption(bgpLogger, lvl)),
+		c:                &c,
+		tracker:          make(map[string]map[string]bool),
+		bmpServers:       bmpServers,
+		bmpPolicy:        bmpPolicy,
+		communities:      communities,
+		largeCommunities: largeCommunities,
 	}
 	return
 }
