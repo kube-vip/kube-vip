@@ -2,8 +2,11 @@ package manager
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -15,10 +18,15 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	"github.com/kube-vip/kube-vip/pkg/manager/worker"
+	"github.com/kube-vip/kube-vip/pkg/node/labeler"
 	"github.com/kube-vip/kube-vip/pkg/node/noop"
 	"github.com/kube-vip/kube-vip/pkg/services"
 	"github.com/kube-vip/kube-vip/pkg/upnp"
 	"github.com/stretchr/testify/assert"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 )
 
 func TestWaitForShutdownReturnsWhenContextIsCancelled(t *testing.T) {
@@ -365,4 +373,74 @@ func TestStartStopsUPNPWhenModeExits(t *testing.T) {
 			}
 		})
 	}
+}
+func TestCleanupNodeLabelsIsBoundedWhenAPIHangs(t *testing.T) {
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		select {
+		case <-request.Context().Done():
+		case <-release:
+		}
+	}))
+	defer server.Close()
+	defer close(release)
+
+	clientSet, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &kubevip.Config{
+		NodeName: "node-a", EnableControlPlane: true, EnableServices: true, EnableNodeLabeling: true,
+	}
+	nodeLabels := labeler.NewManager(config.NodeName, clientSet)
+	processor, err := services.NewServicesProcessor(config, nil, clientSet, clientSet, nil, nil, nodeLabels, nil, lease.NewManager(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{config: config, svcProcessor: processor, nodeLabelManager: nodeLabels}
+
+	done := make(chan struct{})
+	go func() {
+		manager.cleanupNodeLabels()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(nodeLabelShutdownTimeout + 2*time.Second):
+		t.Fatal("node label cleanup did not respect its shutdown budget while the API hung")
+	}
+}
+
+func TestCleanupNodeLabelsLeavesControlPlaneLabelWithoutControlPlane(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != "/api/v1/nodes/node-a" {
+			t.Errorf("unexpected request %s %s", request.Method, request.URL.Path)
+			writer.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		node := &v1.Node{ObjectMeta: metav1.ObjectMeta{
+			Name: "node-a", Labels: map[string]string{kubevip.HasIP: "192.0.2.1"},
+		}}
+		if err := json.NewEncoder(writer).Encode(node); err != nil {
+			t.Errorf("encode node: %v", err)
+		}
+	}))
+	defer server.Close()
+
+	clientSet, err := kubernetes.NewForConfig(&rest.Config{
+		Host: server.URL, ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := &kubevip.Config{NodeName: "node-a", EnableServices: true, EnableNodeLabeling: true}
+	nodeLabels := labeler.NewManager(config.NodeName, clientSet)
+	processor, err := services.NewServicesProcessor(config, nil, clientSet, clientSet, nil, nil, nodeLabels, nil, lease.NewManager(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{config: config, svcProcessor: processor, nodeLabelManager: nodeLabels}
+
+	manager.cleanupNodeLabels()
 }
