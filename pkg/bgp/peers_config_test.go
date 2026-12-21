@@ -76,6 +76,53 @@ func TestAddPeerConfiguresTransportOptions(t *testing.T) {
 	}
 }
 
+func TestAddPeerConfiguresBFD(t *testing.T) {
+	tests := []struct {
+		name         string
+		peer         kubevip.BGPPeer
+		wantMultihop bool
+		wantPort     uint32
+	}{
+		{
+			name:     "single-hop uses the default port",
+			peer:     kubevip.BGPPeer{Address: "192.0.2.30", AS: 65001, BFDEnabled: true},
+			wantPort: 3784,
+		},
+		{
+			name:         "multihop uses the multihop port",
+			peer:         kubevip.BGPPeer{Address: "192.0.2.31", AS: 65001, BFDEnabled: true, BFDMultihop: true},
+			wantMultihop: true,
+			wantPort:     4784,
+		},
+		{
+			name:         "configured port",
+			peer:         kubevip.BGPPeer{Address: "192.0.2.32", AS: 65001, BFDEnabled: true, BFDMultihop: true, BFDPort: 4785},
+			wantMultihop: true,
+			wantPort:     4785,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newPeerTestServer(t, kubevip.BGPConfig{AS: 65000, RouterID: "192.0.2.1"})
+			if err := server.AddPeer(context.Background(), tt.peer); err != nil {
+				t.Fatalf("AddPeer() error = %v", err)
+			}
+
+			bfd := listTestPeer(t, server, tt.peer.Address).GetBfd()
+			if bfd == nil || !bfd.GetEnabled() {
+				t.Fatalf("BFD config = %v, want enabled", bfd)
+			}
+			if bfd.GetMultihop() != tt.wantMultihop {
+				t.Fatalf("BFD multihop = %t, want %t", bfd.GetMultihop(), tt.wantMultihop)
+			}
+			if bfd.GetPort() != tt.wantPort {
+				t.Fatalf("BFD port = %d, want %d", bfd.GetPort(), tt.wantPort)
+			}
+		})
+	}
+}
+
 func newStartedTestBGPServer(t *testing.T, config kubevip.BGPConfig) *Server {
 	t.Helper()
 

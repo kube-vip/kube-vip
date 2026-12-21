@@ -47,14 +47,14 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			name: "IPv6, multi-protocol, BFD, no multi-protocol options",
 			args: args{config: "[fd00:1111:2222:3333:c7d9:7235:6bf7:5d52]:65501::false:::true;300;300;3"},
 			wantBgpPeers: []BGPPeer{
-				{Address: "fd00:1111:2222:3333:c7d9:7235:6bf7:5d52", Port: 179, AS: 65501, MultiHop: false, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+				{Address: "fd00:1111:2222:3333:c7d9:7235:6bf7:5d52", Port: 179, AS: 65501, MultiHop: false, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3784},
 			},
 		},
 		{
 			name: "IPv6, multi-protocol, BFD",
 			args: args{config: "[fd00:1111:2222:3333:c7d9:7235:6bf7:5d52]:65501::false::mpbgp_nexthop=auto_sourceif:true;300;300;3"},
 			wantBgpPeers: []BGPPeer{
-				{Address: "fd00:1111:2222:3333:c7d9:7235:6bf7:5d52", Port: 179, AS: 65501, MultiHop: false, MpbgpNexthop: "auto_sourceif", BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+				{Address: "fd00:1111:2222:3333:c7d9:7235:6bf7:5d52", Port: 179, AS: 65501, MultiHop: false, MpbgpNexthop: "auto_sourceif", BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3784},
 			},
 		},
 		{
@@ -76,7 +76,7 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			name: "multi-protocol, fixed IPv6 nexthop, BFD",
 			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=fixed;mpbgp_ipv6=[fd00::1]:true;200;200;5"},
 			wantBgpPeers: []BGPPeer{
-				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: true, BFDReceiveInterval: 200, BFDTransmitInterval: 200, BFDDetectMultiplier: 5},
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "fixed", MpbgpIPv6: "fd00::1", BFDEnabled: true, BFDReceiveInterval: 200, BFDTransmitInterval: 200, BFDDetectMultiplier: 5, BFDPort: 3784},
 			},
 		},
 		{
@@ -90,7 +90,7 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			name: "multi-protocol, empty IPv6 nexthop",
 			args: args{config: "192.168.0.10:65000::false::mpbgp_nexthop=auto_sourceif;mpbgp_ipv6=:true;300;300;3"},
 			wantBgpPeers: []BGPPeer{
-				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "auto_sourceif", BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3},
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, MpbgpNexthop: "auto_sourceif", BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3784},
 			},
 		},
 		{
@@ -134,6 +134,41 @@ func TestParseBGPPeerConfig(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "BFD multihop with port",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;true;4784"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true, BFDPort: 4784},
+			},
+		},
+		{
+			name: "BFD multihop, default port",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;true"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true, BFDPort: 4784},
+			},
+		},
+		{
+			name: "BFD multihop follows peer multihop",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDMultihop: true, BFDPort: 4784},
+			},
+		},
+		{
+			name: "BFD single-hop on multihop peer",
+			args: args{config: "192.168.0.10:65000::true:::true;300;300;3;false"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: true, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3784},
+			},
+		},
+		{
+			name: "BFD port, multihop left empty",
+			args: args{config: "192.168.0.10:65000::false:::true;300;300;3;;3785"},
+			wantBgpPeers: []BGPPeer{
+				{Address: "192.168.0.10", Port: 179, AS: 65000, MultiHop: false, BFDEnabled: true, BFDReceiveInterval: 300, BFDTransmitInterval: 300, BFDDetectMultiplier: 3, BFDPort: 3785},
+			},
+		},
+		{
 			name: "IPv6 bracketed, with password and multihop",
 			args: args{config: "[fd00:100:64::2]:65000:secret:true"},
 			wantBgpPeers: []BGPPeer{
@@ -173,6 +208,26 @@ func TestParseBGPPeerConfig(t *testing.T) {
 		{
 			name:    "Unsupported parameter",
 			args:    args{config: "1.2.3.4:65000;unknown=value"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD invalid multihop",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;maybe"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD invalid port",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;abc"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD port out of range",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;65536"},
+			wantErr: true,
+		},
+		{
+			name:    "BFD port zero",
+			args:    args{config: "192.168.0.10:65000::false:::true;300;300;3;true;0"},
 			wantErr: true,
 		},
 		{

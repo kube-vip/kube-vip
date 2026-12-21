@@ -963,6 +963,10 @@ func MergeConfigFromFile(config *Config, configFilePath string) error {
 		return fmt.Errorf("invalid config file %s: %w", configFilePath, err)
 	}
 
+	if err := setBFDFileDefaults(config, data); err != nil {
+		return fmt.Errorf("failed to parse BFD settings in config file %s: %w", configFilePath, err)
+	}
+
 	// Runtime BGP consumes BGPConfig.Peers. BGPPeerConfig is retained for CLI
 	// and environment compatibility and normalized only when supplied by the
 	// file; a peer from flags (e.g. --peerAddress with the default --peerAS)
