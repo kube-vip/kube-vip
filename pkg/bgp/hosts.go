@@ -12,8 +12,19 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 )
 
+// recordBGPRouteOperation records exactly one outcome for a public route
+// mutation, including validation, canceled-context and conflict errors.
+func recordBGPRouteOperation(operation string, err error) {
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	metrics.BGPRouteOperationsTotal.WithLabelValues(operation, result).Inc()
+}
+
 // AddHost will update peers of a host
-func (b *Server) AddHost(ctx context.Context, addr string, object string) error {
+func (b *Server) AddHost(ctx context.Context, addr string, object string) (err error) {
+	defer func() { recordBGPRouteOperation("add", err) }()
 	return b.updateHost(ctx, Route{Prefix: addr, Object: object})
 }
 
@@ -26,7 +37,8 @@ type Route struct {
 
 // UpdateRoute adds or replaces a route without withdrawing its prefix first.
 // GoBGP implicitly replaces the locally originated path for the same NLRI.
-func (b *Server) UpdateRoute(ctx context.Context, route Route) error {
+func (b *Server) UpdateRoute(ctx context.Context, route Route) (err error) {
+	defer func() { recordBGPRouteOperation("add", err) }()
 	prefix, err := netip.ParsePrefix(route.Prefix)
 	if err != nil {
 		return err
@@ -62,20 +74,17 @@ func (b *Server) updateHost(ctx context.Context, route Route) error {
 	if !exists || b.nextHops[addr] != route.NextHop {
 		ip, _, err := net.ParseCIDR(addr)
 		if err != nil {
-			metrics.BGPRouteOperationsTotal.WithLabelValues("add", "error").Inc()
 			return err
 		}
 
 		p := b.getPathWithNextHop(ip, route.NextHop)
 		if p == nil {
-			metrics.BGPRouteOperationsTotal.WithLabelValues("add", "error").Inc()
 			return fmt.Errorf("failed to get path for %v", ip)
 		}
 
 		if _, err := b.s.AddPath(apiutil.AddPathRequest{
 			Paths: []*apiutil.Path{p},
 		}); err != nil {
-			metrics.BGPRouteOperationsTotal.WithLabelValues("add", "error").Inc()
 			return err
 		}
 		if b.nextHops == nil {
@@ -98,7 +107,6 @@ func (b *Server) updateHost(ctx context.Context, route Route) error {
 	}
 	objects[object] = true
 
-	metrics.BGPRouteOperationsTotal.WithLabelValues("add", "ok").Inc()
 	return nil
 }
 

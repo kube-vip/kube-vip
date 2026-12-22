@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
+	"github.com/kube-vip/kube-vip/pkg/metrics"
 	api "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	bgppacket "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func newHostTestBGPServer(t *testing.T) *Server {
@@ -336,5 +338,87 @@ func TestAddHostDoesNotTrackFailedAdvertisement(t *testing.T) {
 	}
 	if err := server.AddHost(context.Background(), invalidAddress, "service-b"); err == nil {
 		t.Fatal("second AddHost bypassed advertisement after prior failure")
+	}
+}
+
+// TestBGPRouteOperationCountsEveryAddOutcome verifies that every public add
+// boundary records exactly one outcome, including rejections that return before
+// the advertisement block.
+func TestBGPRouteOperationCountsEveryAddOutcome(t *testing.T) {
+	metrics.BGPRouteOperationsTotal.Reset()
+	t.Cleanup(metrics.BGPRouteOperationsTotal.Reset)
+
+	server := newHostTestBGPServer(t)
+	ctx := context.Background()
+	const prefix = "198.51.100.10/32"
+
+	addOK := func() float64 {
+		return testutil.ToFloat64(metrics.BGPRouteOperationsTotal.WithLabelValues("add", "ok"))
+	}
+	addError := func() float64 {
+		return testutil.ToFloat64(metrics.BGPRouteOperationsTotal.WithLabelValues("add", "error"))
+	}
+
+	// UpdateRoute validation errors never reach the advertisement block.
+	for _, invalid := range []Route{
+		{Prefix: "not-a-prefix", NextHop: "192.0.2.20", Object: "svc"},
+		{Prefix: "198.51.100.0/24", NextHop: "192.0.2.20", Object: "svc"},
+		{Prefix: prefix, NextHop: "127.0.0.1", Object: "svc"},
+	} {
+		if err := server.UpdateRoute(ctx, invalid); err == nil {
+			t.Fatalf("UpdateRoute(%+v) succeeded", invalid)
+		}
+	}
+	if got := addError(); got != 3 {
+		t.Fatalf("add/error after validation failures = %v, want 3", got)
+	}
+
+	// Canceled contexts are counted on both public entry points.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := server.AddHost(cancelled, prefix, "svc"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled AddHost error = %v, want context.Canceled", err)
+	}
+	if err := server.UpdateRoute(cancelled, Route{Prefix: prefix, NextHop: "192.0.2.20", Object: "svc"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled UpdateRoute error = %v, want context.Canceled", err)
+	}
+	if got := addError(); got != 5 {
+		t.Fatalf("add/error after canceled contexts = %v, want 5", got)
+	}
+	if got := addOK(); got != 0 {
+		t.Fatalf("add/ok after rejected adds = %v, want 0", got)
+	}
+
+	// A successful advertisement records exactly one ok.
+	if err := server.AddHost(ctx, prefix, "svc"); err != nil {
+		t.Fatalf("AddHost(): %v", err)
+	}
+	if got := addOK(); got != 1 {
+		t.Fatalf("add/ok after successful add = %v, want 1", got)
+	}
+
+	// The shared-prefix next-hop conflict is rejected and counted.
+	if err := server.AddHost(ctx, prefix, "sibling"); err != nil {
+		t.Fatalf("AddHost(sibling): %v", err)
+	}
+	if err := server.UpdateRoute(ctx, Route{Prefix: prefix, NextHop: "192.0.2.20", Object: "sibling"}); err == nil {
+		t.Fatal("conflicting UpdateRoute succeeded")
+	}
+	if got := addError(); got != 6 {
+		t.Fatalf("add/error after next-hop conflict = %v, want 6", got)
+	}
+
+	// A failed AddPath is counted once, not once per branch.
+	if err := server.s.StopBgp(ctx, &api.StopBgpRequest{}); err != nil {
+		t.Fatalf("StopBgp(): %v", err)
+	}
+	if err := server.UpdateRoute(ctx, Route{Prefix: "198.51.100.11/32", NextHop: "192.0.2.20", Object: "svc"}); err == nil {
+		t.Fatal("UpdateRoute while BGP was stopped succeeded")
+	}
+	if got := addError(); got != 7 {
+		t.Fatalf("add/error after failed AddPath = %v, want 7", got)
+	}
+	if got := addOK(); got != 2 {
+		t.Fatalf("add/ok after failed AddPath = %v, want 2", got)
 	}
 }
