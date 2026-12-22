@@ -79,7 +79,7 @@ func writeFakeIptables(t *testing.T, dir, name, version, rule, stderr string, ex
 	} else {
 		script += "echo '" + rule + "'\n"
 	}
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(script), 0o755); err != nil { //nolint:gosec // G306: the fake iptables script must be executable
 		t.Fatal(err)
 	}
 }
