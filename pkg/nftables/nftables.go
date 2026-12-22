@@ -75,12 +75,12 @@ func AddSNATRules(podIP, vipIP, service, destinationPorts string, ignoreCIDR, al
 		if err != nil {
 			result = "error"
 		} else {
-			setEgressRulesGauge(resolvedTableName, IPv6)
+			markEgressRulesDirty(resolvedTableName, IPv6)
 		}
 		metrics.EgressOperationsTotal.WithLabelValues("add", result).Inc()
 	}()
 
-	conn, err := nftables.New()
+	conn, err := newNFTablesConn()
 	if err != nil {
 		return 0, err
 	}
@@ -323,12 +323,12 @@ func DeleteSNATFromTable(IPv6 bool, service, tableName string) (err error) {
 		if err != nil {
 			result = "error"
 		} else {
-			setEgressRulesGauge(resolvedTableName, IPv6)
+			markEgressRulesDirty(resolvedTableName, IPv6)
 		}
 		metrics.EgressOperationsTotal.WithLabelValues("delete", result).Inc()
 	}()
 
-	conn, err := nftables.New()
+	conn, err := newNFTablesConn()
 	if err != nil {
 		return err
 	}
@@ -360,12 +360,12 @@ func DeleteSNATFromTableIfExists(IPv6 bool, service, tableName string) (err erro
 		if err != nil {
 			result = "error"
 		} else {
-			setEgressRulesGauge(resolvedTableName, IPv6)
+			markEgressRulesDirty(resolvedTableName, IPv6)
 		}
 		metrics.EgressOperationsTotal.WithLabelValues("delete", result).Inc()
 	}()
 
-	conn, err := nftables.New()
+	conn, err := newNFTablesConn()
 	if err != nil {
 		return err
 	}
@@ -415,13 +415,13 @@ func deleteSNATFromTables(IPv6 bool, service, keepTableName string) (err error) 
 			result = "error"
 		} else {
 			for _, tableName := range deletedTables {
-				setEgressRulesGauge(tableName, IPv6)
+				markEgressRulesDirty(tableName, IPv6)
 			}
 		}
 		metrics.EgressOperationsTotal.WithLabelValues("delete", result).Inc()
 	}()
 
-	conn, err := nftables.New()
+	conn, err := newNFTablesConn()
 	if err != nil {
 		return err
 	}
@@ -460,46 +460,148 @@ func shouldDeleteSNATChain(chain *nftables.Chain, chainName, keepTable string) b
 	return chain.Table != nil && chain.Name == chainName && chain.Table.Name != keepTable
 }
 
-// egressRulesGaugeMu serialises reading the ruleset and publishing the count,
-// so an older snapshot from a concurrent Service update cannot overwrite a
-// newer one.
-var egressRulesGaugeMu sync.Mutex
+// egressRulesTableKey identifies one family-specific egress table whose SNAT
+// rule count feeds kube_vip_egress_rules.
+type egressRulesTableKey struct {
+	name string
+	ipv6 bool
+}
 
-func setEgressRulesGauge(tableName string, IPv6 bool) {
+// nftRulesetReader is the subset of nftables.Conn needed to count SNAT rules.
+type nftRulesetReader interface {
+	ListChainsOfTableFamily(family nftables.TableFamily) ([]*nftables.Chain, error)
+	GetRules(t *nftables.Table, c *nftables.Chain) ([]*nftables.Rule, error)
+	CloseLasting() error
+}
+
+var (
+	// newNFTablesConn is replaceable in tests that cannot open netlink sockets.
+	newNFTablesConn = func() (*nftables.Conn, error) {
+		return nftables.New()
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) {
+		return newNFTablesConn()
+	}
+
+	// egressRulesGaugeMu serialises reading the ruleset and publishing the
+	// counts, so an older snapshot cannot overwrite a newer one.
+	egressRulesGaugeMu sync.Mutex
+
+	// egressRulesDirtyMu protects the set of tables that changed since the
+	// last scrape.
+	egressRulesDirtyMu sync.Mutex
+	egressRulesDirty   = map[egressRulesTableKey]struct{}{}
+
+	egressRulesRefresherOnce sync.Once
+)
+
+// markEgressRulesDirty defers counting a table's SNAT rules until
+// kube_vip_egress_rules is scraped. Counting on every mutation rescans the
+// whole table per Service while reconciliation holds the Service lock.
+func markEgressRulesDirty(tableName string, IPv6 bool) {
+	egressRulesRefresherOnce.Do(func() {
+		metrics.RegisterEgressRulesRefresher(refreshEgressRulesGauges)
+	})
+
+	egressRulesDirtyMu.Lock()
+	egressRulesDirty[egressRulesTableKey{name: tableName, ipv6: IPv6}] = struct{}{}
+	egressRulesDirtyMu.Unlock()
+}
+
+// takeDirtyEgressTables drains the dirty set. Mutations that arrive during the
+// following read stay dirty for the next scrape.
+func takeDirtyEgressTables() []egressRulesTableKey {
+	egressRulesDirtyMu.Lock()
+	defer egressRulesDirtyMu.Unlock()
+	if len(egressRulesDirty) == 0 {
+		return nil
+	}
+	pending := make([]egressRulesTableKey, 0, len(egressRulesDirty))
+	for key := range egressRulesDirty {
+		pending = append(pending, key)
+	}
+	clear(egressRulesDirty)
+	return pending
+}
+
+func requeueDirtyEgressTables(keys ...egressRulesTableKey) {
+	if len(keys) == 0 {
+		return
+	}
+	egressRulesDirtyMu.Lock()
+	defer egressRulesDirtyMu.Unlock()
+	for _, key := range keys {
+		egressRulesDirty[key] = struct{}{}
+	}
+}
+
+// refreshEgressRulesGauges recounts every dirty egress table. It runs at
+// scrape time, reads each family once and holds egressRulesGaugeMu across the
+// complete read and publication.
+func refreshEgressRulesGauges() {
+	pending := takeDirtyEgressTables()
+	if len(pending) == 0 {
+		return
+	}
+
 	egressRulesGaugeMu.Lock()
 	defer egressRulesGaugeMu.Unlock()
 
-	conn, err := nftables.New()
+	conn, err := openNFTRulesetReader()
 	if err != nil {
-		slog.Debug("[egress] unable to count nftables SNAT rules", "table", tableName, "err", err)
+		slog.Debug("[egress] unable to count nftables SNAT rules", "err", err)
+		requeueDirtyEgressTables(pending...)
 		return
 	}
 	defer func() { _ = conn.CloseLasting() }()
 
-	family := nftables.TableFamilyIPv4
-	if IPv6 {
-		family = nftables.TableFamilyIPv6
-	}
-	chains, err := conn.ListChainsOfTableFamily(family)
-	if err != nil {
-		slog.Debug("[egress] unable to list nftables SNAT chains", "table", tableName, "err", err)
-		return
+	byFamily := make(map[bool][]egressRulesTableKey, 2)
+	for _, key := range pending {
+		byFamily[key.ipv6] = append(byFamily[key.ipv6], key)
 	}
 
-	count := 0
-	for _, chain := range chains {
-		if chain.Table == nil || chain.Table.Name != tableName || !strings.HasPrefix(chain.Name, egressSNATChainPrefix) {
+	for _, ipv6 := range []bool{false, true} {
+		keys := byFamily[ipv6]
+		if len(keys) == 0 {
 			continue
 		}
-		rules, err := conn.GetRules(chain.Table, chain)
-		if err != nil {
-			slog.Debug("[egress] unable to list nftables SNAT rules", "table", tableName, "chain", chain.Name, "err", err)
-			return
-		}
-		count += len(rules)
-	}
 
-	metrics.SetEgressRules(tableName, count)
+		family := nftables.TableFamilyIPv4
+		if ipv6 {
+			family = nftables.TableFamilyIPv6
+		}
+		chains, err := conn.ListChainsOfTableFamily(family)
+		if err != nil {
+			slog.Debug("[egress] unable to list nftables SNAT chains", "ipv6", ipv6, "err", err)
+			requeueDirtyEgressTables(keys...)
+			continue
+		}
+		chainsByTable := make(map[string][]*nftables.Chain, len(keys))
+		for _, chain := range chains {
+			if chain.Table == nil || !strings.HasPrefix(chain.Name, egressSNATChainPrefix) {
+				continue
+			}
+			chainsByTable[chain.Table.Name] = append(chainsByTable[chain.Table.Name], chain)
+		}
+
+		for _, key := range keys {
+			count := 0
+			failed := false
+			for _, chain := range chainsByTable[key.name] {
+				rules, err := conn.GetRules(chain.Table, chain)
+				if err != nil {
+					slog.Debug("[egress] unable to list nftables SNAT rules", "table", key.name, "chain", chain.Name, "err", err)
+					requeueDirtyEgressTables(key)
+					failed = true
+					break
+				}
+				count += len(rules)
+			}
+			if !failed {
+				metrics.SetEgressRules(key.name, count)
+			}
+		}
+	}
 }
 
 func GetTable(IPv6 bool) *nftables.Table {

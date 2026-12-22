@@ -12,6 +12,8 @@ var (
 	vipAddressesMu           sync.Mutex
 	vipAddressReferences     = map[string]int{}
 	vipAddressLabelCounts    = map[string]int{}
+	egressRulesRefreshersMu  sync.RWMutex
+	egressRulesRefreshers    []func()
 )
 
 var (
@@ -158,7 +160,7 @@ func RegisterPrometheusMetrics() {
 			DNSIPChangesTotal,
 			BGPRoutesAdvertised,
 			BGPRouteOperationsTotal,
-			EgressRules,
+			egressRulesCollector{gauge: EgressRules},
 			EgressOperationsTotal,
 			LeaderTransitionsTotal,
 			IsLeader,
@@ -174,6 +176,40 @@ func RegisterPrometheusMetrics() {
 			CountServiceWatchEvent,
 		)
 	})
+}
+
+// egressRulesCollector refreshes the egress rule counts before a scrape
+// collects them, so SNAT mutations never have to scan the whole ruleset.
+type egressRulesCollector struct {
+	gauge *prometheus.GaugeVec
+}
+
+func (c egressRulesCollector) Describe(ch chan<- *prometheus.Desc) {
+	c.gauge.Describe(ch)
+}
+
+func (c egressRulesCollector) Collect(ch chan<- prometheus.Metric) {
+	egressRulesRefreshersMu.RLock()
+	refreshers := make([]func(), len(egressRulesRefreshers))
+	copy(refreshers, egressRulesRefreshers)
+	egressRulesRefreshersMu.RUnlock()
+
+	for _, refresh := range refreshers {
+		refresh()
+	}
+	c.gauge.Collect(ch)
+}
+
+// RegisterEgressRulesRefresher registers a callback that recounts
+// kube_vip_egress_rules before the gauge is collected. Callbacks must only
+// publish counts; the collector reads the gauge afterwards.
+func RegisterEgressRulesRefresher(refresh func()) {
+	if refresh == nil {
+		return
+	}
+	egressRulesRefreshersMu.Lock()
+	defer egressRulesRefreshersMu.Unlock()
+	egressRulesRefreshers = append(egressRulesRefreshers, refresh)
 }
 
 // SetEgressRules updates a table snapshot and removes an empty dynamic series.

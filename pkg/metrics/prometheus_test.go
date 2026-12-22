@@ -9,6 +9,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 )
 
 func TestBuildInfoScrape(t *testing.T) {
@@ -260,5 +261,62 @@ func TestSetEgressRulesDeletesEmptyTableSeries(t *testing.T) {
 	}
 	if len(families) != 0 {
 		t.Fatalf("empty egress table series remains: %v", families)
+	}
+}
+
+func TestEgressRulesRefresherRunsBeforeCollection(t *testing.T) {
+	EgressRules.Reset()
+
+	egressRulesRefreshersMu.Lock()
+	previousRefreshers := egressRulesRefreshers
+	egressRulesRefreshers = nil
+	egressRulesRefreshersMu.Unlock()
+	t.Cleanup(func() {
+		EgressRules.Reset()
+		egressRulesRefreshersMu.Lock()
+		egressRulesRefreshers = previousRefreshers
+		egressRulesRefreshersMu.Unlock()
+	})
+
+	calls := 0
+	RegisterEgressRulesRefresher(func() {
+		calls++
+		SetEgressRules("kube_vip_v4", calls)
+	})
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(egressRulesCollector{gauge: EgressRules})
+	scrape := func() []*dto.MetricFamily {
+		t.Helper()
+		families, err := registry.Gather()
+		if err != nil {
+			t.Fatalf("gathering egress rules: %v", err)
+		}
+		return families
+	}
+
+	families := scrape()
+	if calls != 1 {
+		t.Fatalf("refresher calls after first scrape = %d, want 1", calls)
+	}
+	if got := testutil.ToFloat64(EgressRules.WithLabelValues("kube_vip_v4")); got != 1 {
+		t.Fatalf("egress rules after first scrape = %v, want 1", got)
+	}
+	if len(families) != 1 {
+		t.Fatalf("scraped metric families = %d, want 1", len(families))
+	}
+
+	scrape()
+	if calls != 2 {
+		t.Fatalf("refresher calls after second scrape = %d, want 2", calls)
+	}
+	if got := testutil.ToFloat64(EgressRules.WithLabelValues("kube_vip_v4")); got != 2 {
+		t.Fatalf("egress rules after second scrape = %v, want 2", got)
+	}
+
+	// A refresher that finds no rules removes the stale series for the scrape.
+	RegisterEgressRulesRefresher(func() { SetEgressRules("kube_vip_v4", 0) })
+	if families := scrape(); len(families) != 0 {
+		t.Fatalf("empty egress table series remains after scrape: %v", families)
 	}
 }
