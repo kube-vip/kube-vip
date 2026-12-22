@@ -60,7 +60,7 @@ sum by (result) (rate(kube_vip_ndp_advertisements_total[5m]))
 | --- | --- | --- | --- |
 | `kube_vip_bgp_routes_advertised` | Gauge | `family` | BGP host routes currently advertised by address family. `family` is `IPv4` or `IPv6`. |
 | `kube_vip_bgp_route_operations_total` | Counter | `op`, `result` | BGP route operations. Current operations are `add` and `delete`; results are `ok` or `error`. |
-| `kube_vip_egress_rules` | Gauge | `table` | Egress SNAT rules currently present in the labeled iptables or nftables table. Mutations mark the table dirty; the value is refreshed from the ruleset when the metric is scraped. |
+| `kube_vip_egress_rules` | Gauge | `table` | Egress SNAT rules currently present in the labeled iptables or nftables table. For the nftables backend, mutations mark the table dirty; the value is refreshed from the ruleset when the metric is scraped. |
 | `kube_vip_egress_operations_total` | Counter | `op`, `result` | Egress SNAT operations. Current operations are `add` and `delete`; results are `ok` or `error`. |
 | `kube_vip_upnp_mappings` | Gauge | — | Number of successful VIP/port/gateway mappings currently tracked by the service processor. |
 
