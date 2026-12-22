@@ -547,6 +547,264 @@ func TestDeleteServiceForContextRejectsStaleServiceContext(t *testing.T) {
 	}
 }
 
+// orderedKeyMutex implements keymutex.KeyMutex with FIFO waiters per key and
+// reports lock attempts, so tests can observe contention deterministically.
+type orderedKeyMutex struct {
+	mu       sync.Mutex
+	held     map[string]bool
+	waiters  map[string][]chan struct{}
+	attempts chan<- string
+}
+
+func newOrderedKeyMutex(attempts chan<- string) *orderedKeyMutex {
+	return &orderedKeyMutex{
+		held:     map[string]bool{},
+		waiters:  map[string][]chan struct{}{},
+		attempts: attempts,
+	}
+}
+
+func (m *orderedKeyMutex) LockKey(key string) {
+	m.mu.Lock()
+	if m.attempts != nil {
+		select {
+		case m.attempts <- key:
+		default:
+		}
+	}
+	if !m.held[key] {
+		m.held[key] = true
+		m.mu.Unlock()
+		return
+	}
+	waiter := make(chan struct{})
+	m.waiters[key] = append(m.waiters[key], waiter)
+	m.mu.Unlock()
+	<-waiter
+}
+
+func (m *orderedKeyMutex) UnlockKey(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if waiters := m.waiters[key]; len(waiters) > 0 {
+		m.waiters[key] = waiters[1:]
+		close(waiters[0])
+		return nil
+	}
+	delete(m.held, key)
+	return nil
+}
+
+// TestDeleteSkipsQueuedEndpointCleanupAfterCancellation exercises Delete while
+// an endpoint cleanup callback for the same Service UID is already queued.
+// Delete cancels the Service context before contending for the UID lock; the
+// queued callback must then run first, observe that its context is no longer
+// current, and return without removing the tracked instance. Delete must be
+// the path that actually removes the instance and its node labels.
+func TestDeleteSkipsQueuedEndpointCleanupAfterCancellation(t *testing.T) {
+	uid := types.UID("service-delete-race")
+	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "service-delete-race", Namespace: "default", UID: uid,
+	}}
+	svcCtx := servicecontext.New(context.Background())
+	lockAttempts := make(chan string, 4)
+	labeler := &testLabeler{}
+	processor := &Processor{
+		serviceLock:      &ServiceLock{mutex: newOrderedKeyMutex(lockAttempts)},
+		config:           &kubevip.Config{},
+		nodeLabelManager: labeler,
+		leaseMgr:         lease.NewManager(),
+		ServiceInstances: []*instance.Instance{{
+			ServiceUID: uid, ServiceSnapshot: service, LabelAdded: true,
+		}},
+	}
+	initializeTestElectionCoordinators(processor)
+	processor.svcMap.Store(uid, svcCtx)
+
+	waitForLockAttempt := func() {
+		t.Helper()
+		select {
+		case key := <-lockAttempts:
+			if key != string(uid) {
+				t.Fatalf("lock attempt for key %q, want %q", key, uid)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("deletion path did not attempt the held UID lock")
+		}
+	}
+
+	// Hold the UID lock while both deletion paths are admitted. The endpoint
+	// callback is queued first; Delete must cancel the context before it queues.
+	processor.serviceLock.Lock(uid)
+	waitForLockAttempt()
+
+	endpointDone := make(chan error, 1)
+	go func() {
+		endpointDone <- processor.deleteServiceForContext(context.Background(), uid, svcCtx)
+	}()
+	waitForLockAttempt()
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- processor.Delete(watch.Event{Type: watch.Deleted, Object: service}, false)
+	}()
+	select {
+	case <-svcCtx.Ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Delete did not cancel the Service context before waiting for the lock")
+	}
+	waitForLockAttempt()
+
+	select {
+	case err := <-endpointDone:
+		t.Fatalf("queued endpoint cleanup completed while the lock was held: %v", err)
+	case err := <-deleteDone:
+		t.Fatalf("Delete completed while the lock was held: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if err := processor.serviceLock.Unlock(uid); err != nil {
+		t.Fatalf("unlock service UID: %v", err)
+	}
+
+	// The FIFO lock grants the queued endpoint callback first. Its context was
+	// cancelled by Delete, so it must return without touching the instance.
+	select {
+	case err := <-endpointDone:
+		if err != nil {
+			t.Fatalf("stale endpoint cleanup returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("endpoint cleanup did not complete")
+	}
+	if got := processor.findServiceInstance(service); got == nil {
+		t.Fatal("stale endpoint cleanup removed the tracked Service instance")
+	}
+	if labeler.removeCalls != 0 {
+		t.Fatalf("stale endpoint cleanup removed node labels %d times, want 0", labeler.removeCalls)
+	}
+
+	// Delete then runs and performs the actual removal.
+	select {
+	case err := <-deleteDone:
+		if err != nil {
+			t.Fatalf("Delete returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Delete did not complete after the endpoint callback")
+	}
+	if got := processor.findServiceInstance(service); got != nil {
+		t.Fatal("Delete left a stale Service instance")
+	}
+	if labeler.removeCalls != 1 {
+		t.Fatalf("node label removals = %d, want 1", labeler.removeCalls)
+	}
+}
+
+type gatedLabeler struct {
+	mu          sync.Mutex
+	removing    chan struct{}
+	release     chan struct{}
+	removeCalls int
+}
+
+func (l *gatedLabeler) AddLabel(map[string]string) error { return nil }
+
+func (l *gatedLabeler) RemoveLabel(map[string]string) error {
+	l.mu.Lock()
+	l.removeCalls++
+	calls := l.removeCalls
+	l.mu.Unlock()
+	if calls == 1 {
+		close(l.removing)
+	}
+	<-l.release
+	return nil
+}
+
+// TestDeleteSerializesCriticalSectionWithEndpointCleanup proves the two deletion
+// paths do not enter their instance-removal critical sections concurrently: an
+// endpoint cleanup that is already inside deleteCurrentService holds the UID
+// lock while blocked removing node labels, and Delete must wait for it.
+func TestDeleteSerializesCriticalSectionWithEndpointCleanup(t *testing.T) {
+	uid := types.UID("service-delete-critical-section")
+	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: "service-delete-critical-section", Namespace: "default", UID: uid,
+	}}
+	svcCtx := servicecontext.New(context.Background())
+	lockAttempts := make(chan string, 4)
+	labeler := &gatedLabeler{removing: make(chan struct{}), release: make(chan struct{})}
+	processor := &Processor{
+		serviceLock:      &ServiceLock{mutex: newOrderedKeyMutex(lockAttempts)},
+		config:           &kubevip.Config{},
+		nodeLabelManager: labeler,
+		leaseMgr:         lease.NewManager(),
+		ServiceInstances: []*instance.Instance{{
+			ServiceUID: uid, ServiceSnapshot: service, LabelAdded: true,
+		}},
+	}
+	initializeTestElectionCoordinators(processor)
+	processor.svcMap.Store(uid, svcCtx)
+
+	endpointDone := make(chan error, 1)
+	go func() {
+		endpointDone <- processor.deleteServiceForContext(context.Background(), uid, svcCtx)
+	}()
+	select {
+	case <-labeler.removing:
+	case <-time.After(time.Second):
+		close(labeler.release)
+		t.Fatal("endpoint cleanup did not enter the critical section")
+	}
+
+	deleteDone := make(chan error, 1)
+	go func() {
+		deleteDone <- processor.Delete(watch.Event{Type: watch.Deleted, Object: service}, false)
+	}()
+	select {
+	case key := <-lockAttempts:
+		if key != string(uid) {
+			t.Fatalf("lock attempt for key %q, want %q", key, uid)
+		}
+	case <-time.After(time.Second):
+		close(labeler.release)
+		t.Fatal("Delete did not attempt the UID lock")
+	}
+	select {
+	case err := <-deleteDone:
+		close(labeler.release)
+		t.Fatalf("Delete entered the critical section while endpoint cleanup held the lock: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(labeler.release)
+	select {
+	case err := <-endpointDone:
+		if err != nil {
+			t.Fatalf("endpoint cleanup returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("endpoint cleanup did not complete")
+	}
+	select {
+	case err := <-deleteDone:
+		if err != nil {
+			t.Fatalf("Delete returned error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Delete did not complete after the endpoint cleanup released the lock")
+	}
+	if got := processor.findServiceInstance(service); got != nil {
+		t.Fatal("concurrent Delete left a stale Service instance")
+	}
+	labeler.mu.Lock()
+	calls := labeler.removeCalls
+	labeler.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("node label removals = %d, want 1", calls)
+	}
+}
+
 func TestAddServiceMarksPreTrackedInstanceAdded(t *testing.T) {
 	uid := types.UID("service-a")
 	service := &v1.Service{ObjectMeta: metav1.ObjectMeta{
