@@ -9,7 +9,10 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/arp"
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
+	"github.com/kube-vip/kube-vip/pkg/metrics"
 	"github.com/kube-vip/kube-vip/pkg/vip"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/vishvananda/netlink"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -44,36 +47,53 @@ type stubNetwork struct {
 	ip            string
 	deleteIPCalls int
 	releaseCalls  int
+	trackMetrics  bool
 }
 
-func (s *stubNetwork) AddIP(bool, bool, ...int) (bool, error) { return false, nil }
-func (s *stubNetwork) AddRoute(bool) (bool, error)            { return false, nil }
-func (s *stubNetwork) ReplaceRoute() error                    { return nil }
-func (s *stubNetwork) DeleteIP() (bool, error)                { s.deleteIPCalls++; return true, nil }
-func (s *stubNetwork) ReleaseAddressMetric()                  { s.releaseCalls++ }
-func (s *stubNetwork) DeleteRoute() error                     { return nil }
-func (s *stubNetwork) UpdateRoutes() (bool, error)            { return false, nil }
-func (s *stubNetwork) IsSet() (*netlink.Addr, error)          { return nil, nil }
-func (s *stubNetwork) IP() string                             { return s.ip }
-func (s *stubNetwork) CIDR() string                           { return s.ip + "/32" }
-func (s *stubNetwork) IPisLinkLocal() bool                    { return false }
-func (s *stubNetwork) PrepareRoute() *netlink.Route           { return nil }
-func (s *stubNetwork) RouteHash() string                      { return "" }
-func (s *stubNetwork) SetIP(string) error                     { return nil }
-func (s *stubNetwork) SetServicePorts(*v1.Service)            {}
-func (s *stubNetwork) Interface() string                      { return "eth0" }
-func (s *stubNetwork) IsDADFAIL() bool                        { return false }
-func (s *stubNetwork) IsDNS() bool                            { return false }
-func (s *stubNetwork) IsDDNS() bool                           { return false }
-func (s *stubNetwork) DDNSHostName() string                   { return "" }
-func (s *stubNetwork) DNSName() string                        { return "" }
-func (s *stubNetwork) SetMask(string) error                   { return nil }
-func (s *stubNetwork) SetHasEndpoints(bool)                   {}
-func (s *stubNetwork) HasEndpoints() bool                     { return false }
-func (s *stubNetwork) ARPName() string                        { return "shared-vip" }
-func (s *stubNetwork) GetPossibleSubnets() string             { return "" }
-func (s *stubNetwork) DHCPFamily() string                     { return "" }
-func (s *stubNetwork) IPVSMark() uint32                       { return 0 }
+func (s *stubNetwork) AddIP(bool, bool, ...int) (bool, error) {
+	if s.trackMetrics {
+		metrics.TrackVIPAddress("eth0", "IPv4", s.ip+"/32")
+	}
+	return true, nil
+}
+func (s *stubNetwork) AddRoute(bool) (bool, error) { return false, nil }
+func (s *stubNetwork) ReplaceRoute() error         { return nil }
+func (s *stubNetwork) DeleteIP() (bool, error) {
+	s.deleteIPCalls++
+	if s.trackMetrics {
+		metrics.UntrackVIPAddress("eth0", "IPv4", s.ip+"/32")
+	}
+	return true, nil
+}
+func (s *stubNetwork) ReleaseAddressMetric() {
+	s.releaseCalls++
+	if s.trackMetrics {
+		metrics.UntrackVIPAddress("eth0", "IPv4", s.ip+"/32")
+	}
+}
+func (s *stubNetwork) DeleteRoute() error            { return nil }
+func (s *stubNetwork) UpdateRoutes() (bool, error)   { return false, nil }
+func (s *stubNetwork) IsSet() (*netlink.Addr, error) { return nil, nil }
+func (s *stubNetwork) IP() string                    { return s.ip }
+func (s *stubNetwork) CIDR() string                  { return s.ip + "/32" }
+func (s *stubNetwork) IPisLinkLocal() bool           { return false }
+func (s *stubNetwork) PrepareRoute() *netlink.Route  { return nil }
+func (s *stubNetwork) RouteHash() string             { return "" }
+func (s *stubNetwork) SetIP(string) error            { return nil }
+func (s *stubNetwork) SetServicePorts(*v1.Service)   {}
+func (s *stubNetwork) Interface() string             { return "eth0" }
+func (s *stubNetwork) IsDADFAIL() bool               { return false }
+func (s *stubNetwork) IsDNS() bool                   { return false }
+func (s *stubNetwork) IsDDNS() bool                  { return false }
+func (s *stubNetwork) DDNSHostName() string          { return "" }
+func (s *stubNetwork) DNSName() string               { return "" }
+func (s *stubNetwork) SetMask(string) error          { return nil }
+func (s *stubNetwork) SetHasEndpoints(bool)          {}
+func (s *stubNetwork) HasEndpoints() bool            { return false }
+func (s *stubNetwork) ARPName() string               { return "shared-vip" }
+func (s *stubNetwork) GetPossibleSubnets() string    { return "" }
+func (s *stubNetwork) DHCPFamily() string            { return "" }
+func (s *stubNetwork) IPVSMark() uint32              { return 0 }
 
 // TestCleanupVIPRetainsSharedVIPWithOneSiblingLeft reproduces the off-by-one:
 // layer2Update already removes its own ARP claim before cleanupVIP runs, so a
@@ -232,5 +252,54 @@ func TestGenerateLabelsFromConfig(t *testing.T) {
 				t.Errorf("label value %q is not a valid label value: %v", got, errs)
 			}
 		})
+	}
+}
+
+// TestCleanupServiceVIPsPreservingReleasesAddressMetric covers a Service
+// stopping while a sibling keeps the shared VIP: the kernel address stays on
+// the interface, so only this owner's VIP address metric reference is released.
+func TestCleanupServiceVIPsPreservingReleasesAddressMetric(t *testing.T) {
+	metrics.VIPAddresses.Reset()
+	t.Cleanup(metrics.VIPAddresses.Reset)
+
+	const shared = "192.0.2.77"
+	network := &stubNetwork{ip: shared, trackMetrics: true}
+	if _, err := network.AddIP(false, false); err != nil {
+		t.Fatal(err)
+	}
+	sibling := &stubNetwork{ip: shared, trackMetrics: true}
+	if _, err := sibling.AddIP(false, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(metrics.VIPAddresses.WithLabelValues("eth0", "IPv4")); got != 1 {
+		t.Fatalf("shared VIP address gauge = %v, want 1", got)
+	}
+
+	done := make(chan struct{})
+	cluster := &Cluster{
+		Network: []vip.Network{network},
+		service: &servicesWorker{done: done, preserveVIPs: map[string]struct{}{shared: {}}},
+	}
+	cluster.cleanupServiceVIPs(&kubevip.Config{}, done)
+
+	if network.releaseCalls != 1 || network.deleteIPCalls != 0 {
+		t.Fatalf("preserving teardown: releases=%d deletes=%d, want 1/0", network.releaseCalls, network.deleteIPCalls)
+	}
+	if got := testutil.ToFloat64(metrics.VIPAddresses.WithLabelValues("eth0", "IPv4")); got != 1 {
+		t.Fatalf("VIP address gauge after preserving teardown = %v, want 1", got)
+	}
+
+	// The remaining owner removes the kernel address and its own reference.
+	if _, err := sibling.DeleteIP(); err != nil {
+		t.Fatal(err)
+	}
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.VIPAddresses)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering VIP address gauge: %v", err)
+	}
+	if len(families) != 0 {
+		t.Fatalf("VIP address series remains after final teardown: %v", families)
 	}
 }

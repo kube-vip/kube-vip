@@ -284,6 +284,9 @@ func (cluster *Cluster) cleanupServiceVIPs(c *kubevip.Config, done chan struct{}
 	}
 	for i := range cluster.Network {
 		if cluster.preserveServiceVIP(done, cluster.Network[i].IP()) {
+			// The address stays on the interface for the sibling that keeps
+			// the lease, so this owner only gives up its metric reference.
+			cluster.Network[i].ReleaseAddressMetric()
 			continue
 		}
 		cluster.cleanupVIP(c, cluster.Network[i], 0)
