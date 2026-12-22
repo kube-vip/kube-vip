@@ -1,10 +1,15 @@
 package nftables
 
 import (
+	"errors"
 	"testing"
 
 	googlenftables "github.com/google/nftables"
 	"github.com/google/nftables/expr"
+	"github.com/kube-vip/kube-vip/pkg/metrics"
+	"github.com/mdlayher/netlink"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 func TestEgressTableName(t *testing.T) {
@@ -227,4 +232,220 @@ func destinationPortSetID(t *testing.T, rule *googlenftables.Rule) (uint32, bool
 	}
 
 	return 0, false
+}
+
+type fakeRulesetReader struct {
+	chainsByFamily map[googlenftables.TableFamily][]*googlenftables.Chain
+	rulesByChain   map[string][]*googlenftables.Rule
+	listCalls      int
+	getRulesCalls  int
+	listErr        error
+	getRulesErr    error
+	onGetRules     func(chain string)
+}
+
+func (f *fakeRulesetReader) ListChainsOfTableFamily(family googlenftables.TableFamily) ([]*googlenftables.Chain, error) {
+	f.listCalls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return f.chainsByFamily[family], nil
+}
+
+func (f *fakeRulesetReader) GetRules(t *googlenftables.Table, c *googlenftables.Chain) ([]*googlenftables.Rule, error) {
+	f.getRulesCalls++
+	// Snapshot before the hook so a mutation during the read is not observed by
+	// this read, mirroring a real ruleset dump that started earlier.
+	rules := f.rulesByChain[t.Name+"/"+c.Name]
+	if f.onGetRules != nil {
+		f.onGetRules(c.Name)
+	}
+	if f.getRulesErr != nil {
+		return nil, f.getRulesErr
+	}
+	return rules, nil
+}
+
+func (f *fakeRulesetReader) CloseLasting() error { return nil }
+
+func resetEgressRulesTestState(t *testing.T) {
+	t.Helper()
+	previousReader := openNFTRulesetReader
+	previousConn := newNFTablesConn
+	metrics.EgressRules.Reset()
+	egressRulesDirtyMu.Lock()
+	clear(egressRulesDirty)
+	egressRulesDirtyMu.Unlock()
+	t.Cleanup(func() {
+		openNFTRulesetReader = previousReader
+		newNFTablesConn = previousConn
+		metrics.EgressRules.Reset()
+		egressRulesDirtyMu.Lock()
+		clear(egressRulesDirty)
+		egressRulesDirtyMu.Unlock()
+	})
+}
+
+func TestEgressRulesGaugeCountedAtScrapeTime(t *testing.T) {
+	resetEgressRulesTestState(t)
+
+	tableV4 := &googlenftables.Table{Name: "kube_vip_v4", Family: googlenftables.TableFamilyIPv4}
+	otherTable := &googlenftables.Table{Name: "other_v4", Family: googlenftables.TableFamilyIPv4}
+	reader := &fakeRulesetReader{
+		chainsByFamily: map[googlenftables.TableFamily][]*googlenftables.Chain{
+			googlenftables.TableFamilyIPv4: {
+				{Table: tableV4, Name: "kube_vip_snat_svc-1"},
+				{Table: tableV4, Name: "kube_vip_snat_svc-2"},
+				{Table: tableV4, Name: "unrelated_chain"},
+				{Table: otherTable, Name: "kube_vip_snat_svc-other"},
+			},
+		},
+		rulesByChain: map[string][]*googlenftables.Rule{
+			"kube_vip_v4/kube_vip_snat_svc-1": {{}, {}},
+			"kube_vip_v4/kube_vip_snat_svc-2": {{}},
+		},
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) { return reader, nil }
+
+	// Three Service mutations in one table must not read the ruleset.
+	for range 3 {
+		markEgressRulesDirty("kube_vip_v4", false)
+	}
+	if reader.listCalls != 0 || reader.getRulesCalls != 0 {
+		t.Fatalf("mutations read the ruleset synchronously: list=%d getRules=%d", reader.listCalls, reader.getRulesCalls)
+	}
+
+	// A scrape scans the family once and each SNAT chain once.
+	refreshEgressRulesGauges()
+	if reader.listCalls != 1 || reader.getRulesCalls != 2 {
+		t.Fatalf("scrape reads: list=%d getRules=%d, want 1/2", reader.listCalls, reader.getRulesCalls)
+	}
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 3 {
+		t.Fatalf("kube_vip_egress_rules = %v, want 3", got)
+	}
+
+	// A scrape without mutations performs no reads.
+	refreshEgressRulesGauges()
+	if reader.listCalls != 1 || reader.getRulesCalls != 2 {
+		t.Fatalf("clean scrape performed reads: list=%d getRules=%d", reader.listCalls, reader.getRulesCalls)
+	}
+}
+
+func TestEgressRulesGaugeKeepsSnapshotOnReadError(t *testing.T) {
+	resetEgressRulesTestState(t)
+
+	table := &googlenftables.Table{Name: "kube_vip_v4", Family: googlenftables.TableFamilyIPv4}
+	reader := &fakeRulesetReader{
+		chainsByFamily: map[googlenftables.TableFamily][]*googlenftables.Chain{
+			googlenftables.TableFamilyIPv4: {{Table: table, Name: "kube_vip_snat_svc-1"}},
+		},
+		rulesByChain: map[string][]*googlenftables.Rule{
+			"kube_vip_v4/kube_vip_snat_svc-1": {{}, {}},
+		},
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) { return reader, nil }
+
+	markEgressRulesDirty("kube_vip_v4", false)
+	refreshEgressRulesGauges()
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 2 {
+		t.Fatalf("initial snapshot = %v, want 2", got)
+	}
+
+	// A failed read keeps the previous value and retries on the next scrape.
+	reader.getRulesErr = errors.New("netlink busy")
+	markEgressRulesDirty("kube_vip_v4", false)
+	refreshEgressRulesGauges()
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 2 {
+		t.Fatalf("snapshot overwritten on read error: got %v, want 2", got)
+	}
+
+	reader.getRulesErr = nil
+	reader.rulesByChain["kube_vip_v4/kube_vip_snat_svc-1"] = []*googlenftables.Rule{{}, {}, {}}
+	refreshEgressRulesGauges()
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 3 {
+		t.Fatalf("snapshot after retry = %v, want 3", got)
+	}
+}
+
+func TestEgressRulesGaugeDropsEmptySeries(t *testing.T) {
+	resetEgressRulesTestState(t)
+
+	reader := &fakeRulesetReader{
+		chainsByFamily: map[googlenftables.TableFamily][]*googlenftables.Chain{},
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) { return reader, nil }
+
+	metrics.SetEgressRules("kube_vip_v4", 1)
+	markEgressRulesDirty("kube_vip_v4", false)
+	refreshEgressRulesGauges()
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(metrics.EgressRules)
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatalf("Gather(): %v", err)
+	}
+	if len(families) != 0 {
+		t.Fatalf("empty table series remains: %v", families)
+	}
+}
+
+func TestEgressRulesGaugeMutationDuringScrapeStaysDirty(t *testing.T) {
+	resetEgressRulesTestState(t)
+
+	table := &googlenftables.Table{Name: "kube_vip_v4", Family: googlenftables.TableFamilyIPv4}
+	reader := &fakeRulesetReader{
+		chainsByFamily: map[googlenftables.TableFamily][]*googlenftables.Chain{
+			googlenftables.TableFamilyIPv4: {{Table: table, Name: "kube_vip_snat_svc-1"}},
+		},
+		rulesByChain: map[string][]*googlenftables.Rule{
+			"kube_vip_v4/kube_vip_snat_svc-1": {{}},
+		},
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) { return reader, nil }
+
+	marked := false
+	reader.onGetRules = func(string) {
+		if !marked {
+			marked = true
+			reader.rulesByChain["kube_vip_v4/kube_vip_snat_svc-1"] = []*googlenftables.Rule{{}, {}, {}}
+			markEgressRulesDirty("kube_vip_v4", false)
+		}
+	}
+
+	markEgressRulesDirty("kube_vip_v4", false)
+	refreshEgressRulesGauges()
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 1 {
+		t.Fatalf("first snapshot = %v, want 1", got)
+	}
+	// The mutation that arrived during the read is picked up next time.
+	refreshEgressRulesGauges()
+	if got := testutil.ToFloat64(metrics.EgressRules.WithLabelValues("kube_vip_v4")); got != 3 {
+		t.Fatalf("follow-up snapshot = %v, want 3", got)
+	}
+}
+
+func TestAddSNATRulesDoesNotScanRuleset(t *testing.T) {
+	resetEgressRulesTestState(t)
+
+	flushErr := errors.New("mocked netlink flush failure")
+	newNFTablesConn = func() (*googlenftables.Conn, error) {
+		return googlenftables.New(googlenftables.WithTestDial(func([]netlink.Message) ([]netlink.Message, error) {
+			return nil, flushErr
+		}))
+	}
+	openNFTRulesetReader = func() (nftRulesetReader, error) {
+		t.Error("ruleset read during a mutation")
+		return nil, errors.New("unexpected ruleset read")
+	}
+
+	if _, err := AddSNATRules("10.244.0.10", "192.0.2.10", "svc-uid", "", nil, nil, false, ""); !errors.Is(err, flushErr) {
+		t.Fatalf("AddSNATRules() error = %v, want %v", err, flushErr)
+	}
+	egressRulesDirtyMu.Lock()
+	dirty := len(egressRulesDirty)
+	egressRulesDirtyMu.Unlock()
+	if dirty != 0 {
+		t.Fatalf("failed AddSNATRules marked %d tables dirty, want 0", dirty)
+	}
 }
