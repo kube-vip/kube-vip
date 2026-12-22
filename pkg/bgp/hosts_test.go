@@ -221,6 +221,41 @@ func TestAddHostDelHostLifecycle(t *testing.T) {
 	}
 }
 
+func TestFailedDelHostKeepsRouteForRetry(t *testing.T) {
+	server := newHostTestBGPServer(t)
+	ctx := context.Background()
+	const prefix = "198.51.100.10/32"
+	if err := server.AddHost(ctx, prefix, "owner"); err != nil {
+		t.Fatalf("AddHost(): %v", err)
+	}
+	assertHostTestOwners(t, server, prefix, "", "owner")
+
+	deletePath := server.s.DeletePath
+	attempts := 0
+	server.deletePathFunc = func(req apiutil.DeletePathRequest) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("injected DeletePath failure")
+		}
+		return deletePath(req)
+	}
+
+	if err := server.DelHost(ctx, prefix, "owner"); err == nil {
+		t.Fatal("DelHost() succeeded despite failed DeletePath")
+	}
+	assertHostTestOwners(t, server, prefix, "", "owner")
+	assertHostTestPath(t, server, prefix, "0.0.0.0", 1)
+
+	if err := server.DelHost(ctx, prefix, "owner"); err != nil {
+		t.Fatalf("retry DelHost(): %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("DeletePath attempts = %d, want 2", attempts)
+	}
+	assertHostTestOwners(t, server, prefix, "")
+	assertHostTestPath(t, server, prefix, "", 0)
+}
+
 func TestUpdateRouteInvalidInputsDoNotPoisonTracker(t *testing.T) {
 	const prefix = "198.51.100.10/32"
 	for _, tt := range []struct{ name, prefix, nextHop string }{
