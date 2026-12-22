@@ -258,16 +258,20 @@ func (e *Egress) setSNATRuleCount() {
 		options = append(options, iptables.Timeout(5))
 	}
 	otherClient, err := iptables.New(options...)
-	if err == nil {
+	if err != nil {
+		log.Debug("[egress] unable to initialise opposite-family iptables", "err", err)
+	} else {
 		otherRules, listErr := otherClient.List(iptables.TableNat, iptables.ChainPOSTROUTING)
 		switch {
 		case listErr == nil:
 			count += countEgressSNATRules(otherRules)
 		case natTableUnavailable(listErr):
-			// The other family has no NAT table, so it holds no SNAT rules.
+			// The kernel has no NAT table for the opposite family, so it holds
+			// no SNAT rules.
 		default:
-			log.Debug("[egress] unable to count ip6tables SNAT rules", "err", listErr)
-			return
+			// A transient opposite-family failure must not suppress the count
+			// read from this family; the next update refreshes the snapshot.
+			log.Debug("[egress] unable to count opposite-family iptables SNAT rules", "err", listErr)
 		}
 	}
 
@@ -275,9 +279,12 @@ func (e *Egress) setSNATRuleCount() {
 }
 
 // natTableUnavailable reports whether listing failed because the kernel has
-// no NAT table for the family, e.g. ip6tables without IPv6 NAT support.
+// no NAT table for the family, e.g. ip6tables without IPv6 NAT support or with
+// IPv6 disabled entirely.
 func natTableUnavailable(err error) bool {
-	return strings.Contains(err.Error(), "Table does not exist")
+	message := err.Error()
+	return strings.Contains(message, "Table does not exist") ||
+		strings.Contains(message, "Address family not supported by protocol")
 }
 
 func countEgressSNATRules(rules []string) int {
