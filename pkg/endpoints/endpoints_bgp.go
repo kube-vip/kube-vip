@@ -15,8 +15,10 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	v1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 )
 
 type bgpRouteManager interface {
@@ -122,8 +124,16 @@ func (b *BGP) processForwardingNode(ctx context.Context, configuredNetworks *syn
 			if err != nil {
 				return err
 			}
-			nextHop, err := b.forwardingNodeAddress(ctx, names, nodes, vip.Is4())
+			nextHop, found, err := b.forwardingNodeAddress(ctx, names, nodes, vip.Is4())
 			if err != nil {
+				// A failed node lookup says nothing about the endpoints: keep the
+				// current route and retry on the next reconciliation rather than
+				// withdrawing a healthy VIP.
+				result = errors.Join(result, err)
+				continue
+			}
+			if !found {
+				err = fmt.Errorf("no endpoint node has a matching InternalIP (IPv4=%t)", vip.Is4())
 				// Never leave a route pointing at a node whose endpoint vanished.
 				if deleteErr := b.bgpServer.DelHost(ctx, network.CIDR(), lease.ServiceNamespacedName(service)); deleteErr != nil {
 					err = fmt.Errorf("%w; withdrawing stale route: %v", err, deleteErr)
@@ -145,7 +155,7 @@ func (b *BGP) processForwardingNode(ctx context.Context, configuredNetworks *syn
 	return result
 }
 
-func (b *BGP) forwardingNodeAddress(ctx context.Context, names []string, nodes map[string][]string, ipv4 bool) (string, error) {
+func (b *BGP) forwardingNodeAddress(ctx context.Context, names []string, nodes map[string][]string, ipv4 bool) (string, bool, error) {
 	for _, name := range names {
 		matching := false
 		for _, address := range nodes[name] {
@@ -158,9 +168,19 @@ func (b *BGP) forwardingNodeAddress(ctx context.Context, names []string, nodes m
 		if !matching {
 			continue
 		}
-		node, err := b.client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		var node *v1.Node
+		err := retry.OnError(retry.DefaultBackoff, isTransientNodeLookupError, func() error {
+			var getErr error
+			node, getErr = b.client.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+			return getErr
+		})
+		// The endpoint provider can still reference a node that was deleted;
+		// continue with the remaining nodes instead of giving up on the Service.
+		if apierrors.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
-			return "", fmt.Errorf("resolving BGP forwarding node %s: %w", name, err)
+			return "", false, fmt.Errorf("resolving BGP forwarding node %s: %w", name, err)
 		}
 		var addresses []string
 		for _, address := range node.Status.Addresses {
@@ -171,10 +191,21 @@ func (b *BGP) forwardingNodeAddress(ctx context.Context, names []string, nodes m
 		}
 		slices.Sort(addresses)
 		if len(addresses) > 0 {
-			return addresses[0], nil
+			return addresses[0], true, nil
 		}
 	}
-	return "", fmt.Errorf("no endpoint node has a matching InternalIP (IPv4=%t)", ipv4)
+	// No node holds a usable next-hop address for this family, so the route is
+	// confirmed stale rather than merely unavailable from a failed lookup.
+	return "", false, nil
+}
+
+// isTransientNodeLookupError reports whether a failed node read is worth
+// retrying. Permanent API errors such as a forbidden or missing resource are
+// returned immediately.
+func isTransientNodeLookupError(err error) bool {
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) ||
+		apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsInternalError(err) || apierrors.IsUnexpectedServerError(err)
 }
 
 func (b *BGP) setInstanceEndpointsStatus(_ *v1.Service, _ *instance.Instance, _ []string) error {
