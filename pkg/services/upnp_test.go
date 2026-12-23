@@ -4,9 +4,9 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -88,34 +88,31 @@ func TestMapUPNPForwardsCancelsGatewayRequest(t *testing.T) {
 			release := make(chan struct{})
 			defer close(release)
 			wantAction := `"` + internetgateway2.URN_WANIPConnection_1 + "#" + action + `"`
-			transport := upnpTestTransport(func(req *http.Request) (*http.Response, error) {
-				// goupnp writes SOAPACTION directly without canonicalizing the header name.
-				for name, values := range req.Header {
-					if !strings.EqualFold(name, "SOAPAction") || !slices.Contains(values, wantAction) {
-						continue
-					}
+			// A real server: mapUPNPForwards resets the clients' transport for a VIP that is
+			// not assigned locally, so the request must go over the default transport.
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				// goupnp writes SOAPACTION without canonicalizing; the server canonicalizes it.
+				if r.Header.Get("SOAPAction") == wantAction {
 					select {
 					case started <- struct{}{}:
 					default:
 					}
 					select {
-					case <-req.Context().Done():
-						return nil, req.Context().Err()
+					case <-r.Context().Done():
 					case <-release:
-						return nil, context.Canceled
 					}
+					return
 				}
-				return &http.Response{
-					StatusCode: http.StatusOK,
-					Body: io.NopCloser(strings.NewReader(`<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">` +
-						`<s:Body><AddPortMappingResponse/></s:Body></s:Envelope>`)),
-				}, nil
-			})
+				_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">`+
+					`<s:Body><AddPortMappingResponse/></s:Body></s:Envelope>`)
+			}))
+			t.Cleanup(srv.Close) // after the deferred close(release) unblocks the handler
+			endpoint, err := url.Parse(srv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
 			gateway := &internetgateway2.WANIPConnection1{ServiceClient: goupnp.ServiceClient{
-				SOAPClient: &soap.SOAPClient{
-					EndpointURL: url.URL{Scheme: "http", Host: "gateway.test"},
-					HTTPClient:  http.Client{Transport: transport},
-				},
+				SOAPClient: soap.NewSOAPClient(*endpoint),
 			}}
 			inst := &instance.Instance{
 				ServiceSnapshot: &v1.Service{

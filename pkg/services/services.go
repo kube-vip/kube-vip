@@ -821,6 +821,10 @@ func mapUPNPForwards(ctx context.Context, s *instance.Instance, gateways []upnp.
 
 	vips, _ := instance.FetchServiceAddresses(s.ServiceSnapshot)
 	for _, vip := range vips {
+		// Some routers only accept a forward requested by the internal client itself.
+		for _, gw := range gateways {
+			gw.SendFrom(vip)
+		}
 		for _, port := range s.ServiceSnapshot.Spec.Ports {
 			for _, gw := range gateways {
 				if ctx.Err() != nil {
