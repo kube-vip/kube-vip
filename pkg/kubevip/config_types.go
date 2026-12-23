@@ -284,6 +284,7 @@ type Etcd struct {
 const (
 	DefaultControlPlaneHealthCheckPeriodSeconds    = 5
 	DefaultControlPlaneHealthCheckFailureThreshold = 3
+	BGPImmediateWithdrawThreshold                  = 0
 )
 
 // HealthCheck defines HTTP health-check settings for control-plane polling.

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	log "log/slog"
 
@@ -240,15 +241,14 @@ func (lb *IPVSLoadBalancer) registerBackend(ctx context.Context, b backend.Backe
 		return nil
 	}
 
-	isHealthy, err := b.Check(ctx)
-	if err := ctx.Err(); err != nil {
-		return err
+	checkErr := b.Check(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if err != nil {
-		log.Error("error checking backend", "address", b.Address(), "port", b.Port(), "err", err)
-	}
-
-	if isHealthy {
+	isHealthy := checkErr == nil
+	if checkErr != nil {
+		log.Error("error checking backend", "address", b.Address(), "port", b.Port(), "err", checkErr)
+	} else {
 		err := lb.addBackend(b.Address(), b.Port())
 		if err != nil {
 			return err
@@ -382,9 +382,14 @@ func ipAndFamily(address string) (netip.Addr, ipvs.AddressFamily, error) {
 }
 
 func (lb *IPVSLoadBalancer) healthCheck(ctx context.Context) {
-	backend.Watch(ctx, lb.interval, func() {
+	interval := time.Duration(lb.interval) * time.Second
+	err := backend.Watch(ctx, interval, func() error {
 		lb.performHealthCheck(ctx)
-	})
+		return nil
+	}, false)
+	if !errors.Is(err, ctx.Err()) {
+		log.Error("IPVS health check loop stopped", "err", err)
+	}
 }
 
 func (lb *IPVSLoadBalancer) requestRestart() {
@@ -406,19 +411,17 @@ func (lb *IPVSLoadBalancer) performHealthCheck(ctx context.Context) {
 	anyUnhealthy := false
 
 	for _, entry := range lb.backendMap {
-		healthy, err := entry.Backend.Check(ctx)
+		err := entry.Backend.Check(ctx)
 		if err != nil {
+			anyUnhealthy = true
 			log.Error("error checking backend", "address", entry.Backend.Address(), "port", entry.Backend.Port(), "err", err)
 		}
+
 		if ctx.Err() != nil {
 			return
 		}
 
-		if !healthy {
-			anyUnhealthy = true
-		}
-
-		entry.Healthy = healthy
+		entry.Healthy = err == nil
 
 		if entry.Healthy == entry.Applied {
 			continue

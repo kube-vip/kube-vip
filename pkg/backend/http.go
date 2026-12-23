@@ -23,19 +23,19 @@ func newHTTPBackend(config *Config) (*httpBackend, error) {
 	}, nil
 }
 
-func (h *httpBackend) Check(ctx context.Context) (bool, error) {
+func (h *httpBackend) Check(ctx context.Context) error {
 	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, h.addr, nil)
 	if reqErr != nil {
-		return false, fmt.Errorf("failed to create health check request: %w", reqErr)
+		return fmt.Errorf("failed to create health check request: %w", reqErr)
 	}
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("health check request failed: %w", err)
+		return fmt.Errorf("health check request failed: %w", err)
 	}
 
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("unexpected status %d from %s", resp.StatusCode, h.addr)
+		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, h.addr)
 	}
-	return true, nil
+	return nil
 }
