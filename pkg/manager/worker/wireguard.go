@@ -113,7 +113,8 @@ func (w *WireGuard) StartServices(ctx context.Context) error {
 			return err
 		}
 	} else {
-		w.GlobalLeader(ctx, w.config.ServicesLeaseName)
+		// WireGuard keeps upstream release on cancel.
+		w.GlobalLeader(ctx, w.config.ServicesLeaseName, false)
 	}
 	return nil
 }
