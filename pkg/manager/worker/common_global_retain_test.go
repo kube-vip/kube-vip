@@ -51,7 +51,7 @@ func TestGlobalSameIdentityReacquireKeepsHolder(t *testing.T) {
 			api := newRetainTestAPI(t)
 			manager := &election.Manager{KubernetesClient: api.client}
 
-			first := startGlobalMember(t, api.client, manager, retainTestConfig("node-a", retainTestL), true)
+			first := startGlobalMember(t, api.client, manager, retainTestConfig("node-a", retainTestL))
 			first.waitStarted(t, retainTestL)
 			before := getRetainLease(t, api.client)
 			if holder(before) != "node-a" {
@@ -63,7 +63,7 @@ func TestGlobalSameIdentityReacquireKeepsHolder(t *testing.T) {
 			t.Logf("after cancel: holder=%q transitions=%d leaseDurationSeconds=%d",
 				holder(after), transitions(after), leaseSeconds(after))
 
-			second := startGlobalMember(t, api.client, manager, retainTestConfig(tc.next, retainTestL), true)
+			second := startGlobalMember(t, api.client, manager, retainTestConfig(tc.next, retainTestL))
 			second.waitStarted(t, 3*retainTestL)
 			restart := time.Since(stopped)
 			got := getRetainLease(t, api.client)
@@ -105,7 +105,7 @@ func TestGlobalCancelRetainsLeaseAndCleansVIP(t *testing.T) {
 	m := startRealMember(t, api, retainTestConfig("node-a", retainTestL), func(c *Common, ctx context.Context) {
 		c.GlobalLeader(ctx, retainTestLeaseName, true) // as arp.go/bgp.go/table.go
 	})
-	waitHolder(t, api.client, "node-a", retainTestL)
+	waitHolder(t, api.client, retainTestL)
 	if !m.net.isPresent() {
 		t.Fatal("VIP was not added before cancellation")
 	}
@@ -141,7 +141,7 @@ func TestGlobalOnStoppedLeadingCleansVIPWithoutWatcher(t *testing.T) {
 		c.runGlobalElectionWithVIPProvider(ctx, stopOnlyActions{c}, retainTestLeaseName, c.config, c.electionMgr,
 			c.svcProcessor.OwnedServiceVIPs, true)
 	})
-	waitHolder(t, api.client, "node-a", retainTestL)
+	waitHolder(t, api.client, retainTestL)
 	m.stop(t)
 
 	if m.kills.Load() == 0 {
@@ -173,8 +173,8 @@ func TestGlobalRenewFailureRetainsLeaseUntilExpiry(t *testing.T) {
 	a := startRealMember(t, api, retainTestConfig("node-a", l), func(c *Common, ctx context.Context) {
 		c.GlobalLeader(ctx, retainTestLeaseName, true)
 	})
-	waitHolder(t, api.client, "node-a", l)
-	peer := startGlobalMember(t, api.client, manager, retainTestConfig("node-b", l), true)
+	waitHolder(t, api.client, l)
+	peer := startGlobalMember(t, api.client, manager, retainTestConfig("node-b", l))
 	time.Sleep(1500 * time.Millisecond) // let the peer observe the valid Lease
 
 	failed := time.Now()
@@ -219,7 +219,7 @@ func TestWireGuardGlobalServicesReleasesLeaseOnCancel(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	waitHolder(t, api.client, "node-a", retainTestL)
+	waitHolder(t, api.client, retainTestL)
 	m.stop(t)
 	if got := holder(getRetainLease(t, api.client)); got != "" {
 		t.Errorf("holder after cancel = %q, want released (empty) for WireGuard", got)
@@ -260,7 +260,7 @@ type retainMember struct {
 	done    chan struct{}
 }
 
-func startGlobalMember(t *testing.T, client *kubernetes.Clientset, manager *election.Manager, config *kubevip.Config, retain bool) *retainMember {
+func startGlobalMember(t *testing.T, client *kubernetes.Clientset, manager *election.Manager, config *kubevip.Config) *retainMember {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &retainMember{
@@ -273,7 +273,7 @@ func startGlobalMember(t *testing.T, client *kubernetes.Clientset, manager *elec
 	go func() {
 		defer close(m.done)
 		common.runGlobalElectionWithVIPProvider(ctx, m.actions, retainTestLeaseName, config, manager,
-			lease.StaticVIPProvider([]string{retainTestVIP}), retain)
+			lease.StaticVIPProvider([]string{retainTestVIP}), true)
 	}()
 	t.Cleanup(cancel)
 	return m
@@ -447,17 +447,17 @@ func (*retainNetwork) IPVSMark() uint32              { return 0 }
 
 // --- Lease helpers and fake API ---
 
-func waitHolder(t *testing.T, client *kubernetes.Clientset, want string, timeout time.Duration) {
+func waitHolder(t *testing.T, client *kubernetes.Clientset, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		l, err := client.CoordinationV1().Leases(retainTestNamespace).Get(context.Background(), retainTestLease, metav1.GetOptions{})
-		if err == nil && holder(l) == want {
+		if err == nil && holder(l) == "node-a" {
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Fatalf("Lease holder did not become %q within %s", want, timeout)
+	t.Fatalf("Lease holder did not become node-a within %s", timeout)
 }
 
 func getRetainLease(t *testing.T, client *kubernetes.Clientset) *coordinationv1.Lease {

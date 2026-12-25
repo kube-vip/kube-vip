@@ -22,7 +22,7 @@ func TestLeaderMetricSetBeforeBlockingCallback(t *testing.T) {
 	transitionsTotal := metrics.LeaderTransitionsTotal.WithLabelValues(retainTestLease)
 	before := testutil.ToFloat64(transitionsTotal)
 
-	m := startGlobalMember(t, api.client, manager, retainTestConfig(node, retainTestL), true)
+	m := startGlobalMember(t, api.client, manager, retainTestConfig(node, retainTestL))
 	m.waitStarted(t, retainTestL) // callback is running and blocks until cancel
 
 	if got := testutil.ToFloat64(isLeader); got != 1 {
