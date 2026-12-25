@@ -27,6 +27,30 @@ func TestDrainLinkUpdatesReleasesParkedSender(t *testing.T) {
 	}
 }
 
+func TestIsUp(t *testing.T) {
+	tests := []struct {
+		state netlink.LinkOperState
+		want  bool
+	}{
+		{netlink.OperUp, true},
+		// Set by drivers that do not report an operational state, and by lo.
+		{netlink.OperUnknown, true},
+		{netlink.OperNotPresent, false},
+		{netlink.OperDown, false},
+		{netlink.OperLowerLayerDown, false},
+		{netlink.OperTesting, false},
+		{netlink.OperDormant, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.state.String(), func(t *testing.T) {
+			if got := isUp(tt.state); got != tt.want {
+				t.Fatalf("isUp(%s) = %t, want %t", tt.state, got, tt.want)
+			}
+		})
+	}
+}
+
 // stubNetwork is a minimal vip.Network implementation; only ARPName matters here.
 type stubNetwork struct {
 	name          string
