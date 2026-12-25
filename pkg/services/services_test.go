@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -420,6 +421,37 @@ func TestGenerateLabelsFromService(t *testing.T) {
 			}
 			if errs := validation.IsValidLabelValue(got); len(errs) > 0 {
 				t.Errorf("label value %q is not a valid label value: %v", got, errs)
+			}
+		})
+	}
+}
+
+func TestGenerateLabelsFromServiceLengthLimit(t *testing.T) {
+	// The name part of a label key and a label value are limited to 63
+	// characters. "<name>.kube-system" reaches it with a 51 character name.
+	tests := []struct {
+		name      string
+		service   string
+		addresses string
+		want      int
+	}{
+		{name: "longest label key", service: strings.Repeat("a", 51), addresses: "192.0.2.105", want: 1},
+		{name: "label key too long", service: strings.Repeat("a", 52), addresses: "192.0.2.105", want: 0},
+		{name: "label value too long", service: "traefik", addresses: "2001:db8::105,2001:db8::106", want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        tt.service,
+					Namespace:   "kube-system",
+					Annotations: map[string]string{kubevip.LoadbalancerIPAnnotation: tt.addresses},
+				},
+			}
+
+			if labels := generateLabelsFromService(svc); len(labels) != tt.want {
+				t.Errorf("got labels %v, want %d", labels, tt.want)
 			}
 		})
 	}

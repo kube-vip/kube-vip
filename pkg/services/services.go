@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -408,6 +409,10 @@ func (p *Processor) configureService(ctx context.Context, svcCtx *servicecontext
 	}
 
 	labels := generateLabelsFromService(svc)
+	if labels == nil && p.config.EnableNodeLabeling {
+		log.Warn("[service] not labeling node, the label name <name>.<namespace> or its value exceeds 63 characters",
+			"service", svc.Name, "namespace", svc.Namespace)
+	}
 	// Claim the label before adding it, so neither a stale label sweep nor the
 	// teardown of a replaced Service with the same name removes it.
 	added, err := p.claimNodeLabels(ctx, inst.UID(), labels)
@@ -1078,6 +1083,8 @@ func (p *Processor) refreshUPNPForward(ctx context.Context, serviceInstance *ins
 }
 
 // generateLabelsFromService generates the service-provided node label for svc.
+// It returns nil if Kubernetes would reject the label, which would otherwise
+// fail the whole Service: a label name and value are limited to 63 characters.
 func generateLabelsFromService(svc *v1.Service) map[string]string {
 	addresses, _ := instance.FetchServiceAddresses(svc)
 
@@ -1086,7 +1093,11 @@ func generateLabelsFromService(svc *v1.Service) map[string]string {
 		sanitized[i] = utils.SanitizeIPForLabel(addr)
 	}
 
-	return map[string]string{
-		fmt.Sprintf("%s/%s.%s", kubevip.ServiceProvided, svc.Name, svc.Namespace): strings.Join(sanitized, "_"),
+	key := fmt.Sprintf("%s/%s.%s", kubevip.ServiceProvided, svc.Name, svc.Namespace)
+	value := strings.Join(sanitized, "_")
+	if len(content.IsLabelKey(key)) > 0 || len(content.IsLabelValue(value)) > 0 {
+		return nil
 	}
+
+	return map[string]string{key: value}
 }
