@@ -531,6 +531,68 @@ func (p *Processor) RecoverAddresses(ctx context.Context) error {
 	return nil
 }
 
+// ReleaseFollowerAddresses removes VIPs of this instance's Services that another
+// node now holds. Unlike RecoverAddresses it leaves every other tagged address
+// alone: a follower may share the host with the control-plane VIP or with
+// another kube-vip instance. The caller must stop it before this node activates Services.
+func (p *Processor) ReleaseFollowerAddresses(ctx context.Context) error {
+	if p.clientSet == nil || p.config.RoutingProtocol < 4 {
+		return nil
+	}
+	services, err := p.listServices(ctx)
+	if err != nil {
+		return fmt.Errorf("list Services for follower address release: %w", err)
+	}
+	holders := make(map[string]string)
+	stale := make(map[string]struct{})
+	for _, service := range services {
+		if !p.serviceOwnsRecoverableVIP(service) || forcesPerServiceElection(service) {
+			continue
+		}
+		retained, err := p.serviceAddressRetained(ctx, service, holders)
+		if err != nil {
+			return err
+		}
+		if retained {
+			continue
+		}
+		for _, address := range serviceVIPAddresses(service) {
+			if ip := net.ParseIP(address); ip != nil {
+				stale[ip.String()] = struct{}{}
+			}
+		}
+	}
+	// Another instance on this host may hold the same address under its own Lease.
+	held := make(map[string]struct{})
+	if err := p.retainAnnotatedLeaseVIPs(ctx, holders, held, stale); err != nil {
+		return err
+	}
+	for address := range held {
+		delete(stale, address)
+	}
+	if p.config.EnableControlPlane {
+		addresses, known := configuredVIPAddresses(p.config)
+		if !known {
+			log.Warn("skipping follower address release for hostname-backed control-plane VIP")
+			return nil
+		}
+		for _, address := range addresses {
+			delete(stale, address)
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	removed, err := vip.RemoveKubeVIPAddresses(p.config.RoutingProtocol, stale)
+	if err != nil {
+		return fmt.Errorf("release follower kube-vip addresses: %w", err)
+	}
+	if removed != 0 {
+		log.Info("removed Service VIPs held by another node", "count", removed)
+	}
+	return nil
+}
+
 func (p *Processor) retainAnnotatedLeaseVIPs(ctx context.Context, holders map[string]string,
 	retainedVIPs, desiredServiceVIPs map[string]struct{}) error {
 	namespace := v1.NamespaceAll
