@@ -273,8 +273,11 @@ func watch(ctx context.Context, interfaceName string, operStateHandler func(netl
 	}
 }
 
+// isUp treats the unknown state as up, like the interface check at startup: not
+// every driver sets an operational state, and the kernel reports "down" once the
+// interface is taken down.
 func isUp(operState netlink.LinkOperState) bool {
-	return operState == netlink.OperUp
+	return operState == netlink.OperUp || operState == netlink.OperUnknown
 }
 
 // drainLinkUpdates releases a netlink sender that is parked on an unread update
