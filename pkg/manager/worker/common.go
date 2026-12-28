@@ -6,6 +6,7 @@ import (
 	log "log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/kube-vip/kube-vip/pkg/arp"
 	"github.com/kube-vip/kube-vip/pkg/cluster"
@@ -19,6 +20,10 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/services"
 	"k8s.io/client-go/kubernetes"
 )
+
+const followerReleaseRetry = time.Second
+
+const followerReleaseTimeout = 30 * time.Second
 
 type Common struct {
 	arpMgr       *arp.Manager
@@ -100,7 +105,87 @@ func (c *Common) GlobalLeader(ctx context.Context, leaseName string) {
 	if c.svcProcessor != nil {
 		vipProvider = c.svcProcessor.OwnedServiceVIPs
 	}
-	c.runGlobalElectionWithVIPProvider(servicesCtx, c, leaseName, c.config, c.electionMgr, vipProvider)
+	actions := &globalServiceActions{Common: c, ctx: servicesCtx}
+	if c.svcProcessor != nil {
+		actions.release = c.svcProcessor.ReleaseFollowerAddresses
+	}
+	defer actions.stopRelease()
+	c.runGlobalElectionWithVIPProvider(servicesCtx, actions, leaseName, c.config, c.electionMgr, vipProvider)
+}
+
+// globalServiceActions releases VIPs that a crashed instance of this node left in
+// the kernel. The services watcher recovers addresses only while leading, so a
+// node that returns after a peer took the Lease would answer ARP for the VIP forever.
+type globalServiceActions struct {
+	*Common
+	ctx     context.Context //nolint:containedctx // OnNewLeader has no context of its own
+	release func(context.Context) error
+
+	mu     sync.Mutex
+	closed bool // leading or stopping: no release may start any more
+	cancel context.CancelFunc
+	done   chan struct{} // closed when the running release returns
+}
+
+// OnNewLeader runs in its own goroutine (client-go), possibly after this node
+// has started leading. One release at a time is enough: every attempt reads the
+// current holder.
+func (a *globalServiceActions) OnNewLeader(identity string) {
+	a.Common.OnNewLeader(identity)
+	// etcd ownership is not visible through the API, and on-demand elections may
+	// already hold VIPs on this node. Preserved VIPs stay by request.
+	if identity == a.config.NodeName || a.release == nil || a.config.PreserveVIPOnLeadershipLoss ||
+		a.config.LeaderElectionType == "etcd" || a.config.PerServiceElectionOnDemand {
+		return
+	}
+	a.mu.Lock()
+	if a.closed || a.cancel != nil {
+		a.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	done := make(chan struct{})
+	a.cancel, a.done = cancel, done
+	a.mu.Unlock()
+	defer func() {
+		cancel()
+		a.mu.Lock()
+		a.cancel = nil
+		a.mu.Unlock()
+		close(done)
+	}()
+	for {
+		attempt, stop := context.WithTimeout(ctx, followerReleaseTimeout) // the client has no request timeout
+		err := a.release(attempt)
+		stop()
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		log.Warn("follower address release failed, retrying", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(followerReleaseRetry):
+		}
+	}
+}
+
+// OnStartedLeading waits for a running release, so it cannot remove a VIP that
+// this node activates as the leader.
+func (a *globalServiceActions) OnStartedLeading(ctx context.Context) {
+	a.stopRelease()
+	a.Common.OnStartedLeading(ctx)
+}
+
+func (a *globalServiceActions) stopRelease() {
+	a.mu.Lock()
+	a.closed = true
+	cancel, done := a.cancel, a.done
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+		<-done
+	}
 }
 
 func (c *Common) ServicesNoLeader(ctx context.Context) error {

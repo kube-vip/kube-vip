@@ -1555,6 +1555,22 @@ func CleanupKubeVIPAddresses(protocol int, retained map[string]struct{}) (int, e
 	return removed, nil
 }
 
+// RemoveKubeVIPAddresses removes only the tagged addresses matching the supplied VIPs.
+func RemoveKubeVIPAddresses(protocol int, vips map[string]struct{}) (int, error) {
+	removed := 0
+	err := forEachKubeVIPAddress(protocol, func(link netlink.Link, address netlink.Addr) error {
+		if _, remove := vips[address.IP.String()]; !remove {
+			return nil
+		}
+		if err := netlink.AddrDel(link, &address); err != nil {
+			return errors.Wrapf(err, "deleting kube-vip address %q from interface %q", address.IP, link.Attrs().Name)
+		}
+		removed++
+		return nil
+	})
+	return removed, err
+}
+
 func forEachKubeVIPAddress(protocol int, visit func(netlink.Link, netlink.Addr) error) error {
 	links, err := netlink.LinkList()
 	if err != nil {
