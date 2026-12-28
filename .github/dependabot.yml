@@ -6,6 +6,17 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
+    groups:
+      codeql:
+        applies-to: version-updates
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
+      codeql-security:
+        applies-to: security-updates
+        patterns:
+          - "github/codeql-action"
+          - "github/codeql-action/*"
   - package-ecosystem: gomod
     directory: /
     schedule:
