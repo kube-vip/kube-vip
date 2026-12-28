@@ -414,12 +414,7 @@ func TestBGPHealthCheckLoop_GateVIPRemovesStaleVIPOnFirstFailure(t *testing.T) {
 func TestBGPHealthCheckLoop_GateVIPKeepsVIPWhenShutdownInterruptsCheck(t *testing.T) {
 	t.Parallel()
 	// The server never answers, so the check is still in flight when we cancel.
-	checking := make(chan struct{}, 1)
-	healthcheck := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		checking <- struct{}{}
-		<-r.Context().Done()
-	}))
-	t.Cleanup(healthcheck.Close)
+	healthcheck, checking := newHangingHealthServer(t)
 
 	cfg := newBGPConfig(healthcheck.URL, "")
 	cfg.ControlPlaneHealthCheck.GateVIP = true
@@ -461,6 +456,180 @@ func TestRoutingTableHealthCheck_RemovesVIPWhenUnhealthy(t *testing.T) {
 	healthcheck.setStatus(http.StatusServiceUnavailable)
 	expectEventually(t, func() bool { return !network.isPresent() },
 		"VIP should be removed once health check becomes unhealthy")
+}
+
+func TestRoutingTableHealthCheck_DeleteIPFailureStopsAndKills(t *testing.T) {
+	t.Parallel()
+
+	network := &mockNetwork{ip: "10.0.0.1", cidr: testCIDR, present: true}
+	injected := errors.New("mock DeleteIP error")
+	network.setDeleteIPErr(injected)
+
+	expectRoutingTableDeleteIPFailure(t, injected, network)
+
+	if network.deleteIPCalls != 1 {
+		t.Errorf("DeleteIP() calls = %d, want 1", network.deleteIPCalls)
+	}
+}
+
+func TestRoutingTableHealthCheck_DeleteIPFailureSkipsRemainingNetworks(t *testing.T) {
+	t.Parallel()
+
+	first := &mockNetwork{ip: "10.0.0.1", cidr: testCIDR, present: true}
+	second := &mockNetwork{ip: "10.0.0.2", cidr: testCIDR, present: true}
+	injected := errors.New("mock DeleteIP error")
+	first.setDeleteIPErr(injected)
+
+	expectRoutingTableDeleteIPFailure(t, injected, first, second)
+
+	if second.deleteIPCalls != 0 {
+		t.Errorf("second network DeleteIP() calls = %d, want 0", second.deleteIPCalls)
+	}
+}
+
+func expectRoutingTableDeleteIPFailure(t *testing.T, injected error, networks ...vip.Network) {
+	t.Helper()
+	healthcheck := newTestHealthServer(t, http.StatusServiceUnavailable)
+	t.Cleanup(healthcheck.server.Close)
+
+	cfg := newRoutingTableConfig(healthcheck.server.URL, healthcheck.caPath)
+	c, err := cluster.InitCluster(cfg, true, nil, nil, route.NewManager(), nil)
+	if err != nil {
+		t.Fatalf("InitCluster: %v", err)
+	}
+	c.Network = networks
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var killCalls atomic.Int32
+	killFunc := func() {
+		killCalls.Add(1)
+		// Simulate manager shutdown so StartVipService can join its context watcher.
+		cancel()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.StartVipService(ctx, cfg, nil, nil, killFunc)
+	}()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, injected) {
+			t.Fatalf("StartVipService() error = %v, want wrapped %v", err, injected)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartVipService did not return after DeleteIP failed")
+	}
+
+	if killCalls.Load() == 0 {
+		t.Fatal("killFunc was not called after DeleteIP failed")
+	}
+}
+
+func TestRoutingTableHealthCheck_KeepsVIPWhenShutdownInterruptsCheck(t *testing.T) {
+	t.Parallel()
+	// The server never answers, so the check is still in flight when we cancel.
+	healthcheck, checking := newHangingHealthServer(t)
+
+	cfg := newRoutingTableConfig(healthcheck.URL, "")
+	cfg.ControlPlaneHealthCheck.TimeoutSeconds = 10
+	// The VIP was left on the interface by a previous run.
+	network := &mockNetwork{ip: "10.0.0.1", cidr: testCIDR, present: true}
+	c, err := cluster.InitCluster(cfg, true, nil, nil, route.NewManager(), nil)
+	if err != nil {
+		t.Fatalf("InitCluster: %v", err)
+	}
+	c.Network = []vip.Network{network}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.StartVipService(ctx, cfg, nil, nil, func() {})
+	}()
+
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("health check did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("StartVipService() error = %v, want nil on shutdown", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartVipService did not stop after context cancellation")
+	}
+	if !network.isPresent() {
+		t.Error("shutdown should keep the VIP")
+	}
+	if got := network.deleteIPCount(); got != 0 {
+		t.Errorf("DeleteIP() calls = %d, want 0", got)
+	}
+}
+
+func TestRoutingTableHealthCheck_KeepsRouteWhenShutdownInterruptsCheck(t *testing.T) {
+	t.Parallel()
+	checking := make(chan struct{})
+	var requests atomic.Int32
+	healthcheck := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch requests.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusOK)
+			return
+		case 2:
+			close(checking)
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(healthcheck.Close)
+
+	cfg := newRoutingTableConfig(healthcheck.URL, "")
+	cfg.ControlPlaneHealthCheck.TimeoutSeconds = 10
+	network := &mockNetwork{ip: "10.0.0.1", cidr: testCIDR}
+	routeMgr := route.NewManager()
+	c, err := cluster.InitCluster(cfg, true, nil, nil, routeMgr, nil)
+	if err != nil {
+		t.Fatalf("InitCluster: %v", err)
+	}
+	c.Network = []vip.Network{network}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.StartVipService(ctx, cfg, nil, nil, func() {})
+	}()
+
+	select {
+	case <-checking:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second health check did not start")
+	}
+	if !network.isPresent() || !routeMgr.Check(network.RouteHash()) {
+		t.Fatal("the first healthy check should add the VIP and route")
+	}
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("StartVipService() error = %v, want nil on shutdown", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StartVipService did not stop after context cancellation")
+	}
+	if !network.isPresent() {
+		t.Error("shutdown should keep the VIP")
+	}
+	if !routeMgr.Check(network.RouteHash()) {
+		t.Error("shutdown should keep the route")
+	}
 }
 
 func TestRoutingTableHealthCheck_AddsIPv6VIPWithIPv4HealthCheckURL(t *testing.T) {
@@ -792,6 +961,7 @@ type mockNetwork struct {
 	present       bool
 	setMaskErr    error
 	addIPErr      error
+	deleteIPErr   error
 	addIPCalls    int
 	deleteIPCalls int
 }
@@ -813,9 +983,21 @@ func (m *mockNetwork) addIPCount() int {
 	return m.addIPCalls
 }
 
+func (m *mockNetwork) deleteIPCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.deleteIPCalls
+}
+
 func (m *mockNetwork) setAddIPErr(err error) {
 	m.mu.Lock()
 	m.addIPErr = err
+	m.mu.Unlock()
+}
+
+func (m *mockNetwork) setDeleteIPErr(err error) {
+	m.mu.Lock()
+	m.deleteIPErr = err
 	m.mu.Unlock()
 }
 
@@ -823,6 +1005,9 @@ func (m *mockNetwork) DeleteIP() (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.deleteIPCalls++
+	if m.deleteIPErr != nil {
+		return false, m.deleteIPErr
+	}
 	deleted := m.present
 	m.present = false
 	return deleted, nil
@@ -872,6 +1057,24 @@ type testHealthServer struct {
 	server     *httptest.Server
 	statusCode atomic.Int64
 	caPath     string
+}
+
+// newHangingHealthServer returns a health check server that never answers: each
+// request hangs until its context is cancelled. The returned channel receives a
+// value when the first request arrives. The handler never blocks sending to it,
+// so extra requests cannot leave the server stuck and hang its Close.
+func newHangingHealthServer(t *testing.T) (*httptest.Server, <-chan struct{}) {
+	t.Helper()
+	checking := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case checking <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	return server, checking
 }
 
 func newTestHealthServer(t *testing.T, status int) *testHealthServer {

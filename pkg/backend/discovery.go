@@ -63,15 +63,15 @@ func (d *discoveryBackend) createClient() (*kubernetes.Clientset, error) {
 	return client, nil
 }
 
-func (d *discoveryBackend) Check(ctx context.Context) (bool, error) {
+func (d *discoveryBackend) Check(ctx context.Context) error {
 	client, err := d.createClient()
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	_, err = client.DiscoveryClient.ServerVersionWithContext(ctx)
 	if err != nil {
-		return false, fmt.Errorf("failed to discover k8s version: %w", err)
+		return fmt.Errorf("failed to discover k8s version: %w", err)
 	}
-	return true, nil
+	return nil
 }

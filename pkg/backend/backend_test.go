@@ -320,10 +320,9 @@ func TestHTTPBackendCheck(t *testing.T) {
 	tests := []struct {
 		name       string
 		statusCode int
-		want       bool
 		wantErr    bool
 	}{
-		{name: "healthy status", statusCode: http.StatusOK, want: true},
+		{name: "healthy status", statusCode: http.StatusOK},
 		{name: "unhealthy status", statusCode: http.StatusServiceUnavailable, wantErr: true},
 	}
 
@@ -345,10 +344,7 @@ func TestHTTPBackendCheck(t *testing.T) {
 				t.Fatalf("creating backend: %v", err)
 			}
 
-			got, err := entry.Check(context.Background())
-			if got != tt.want {
-				t.Errorf("Check() = %t, want %t", got, tt.want)
-			}
+			err = entry.Check(context.Background())
 			if (err != nil) != tt.wantErr {
 				t.Errorf("Check() error = %v, want error = %t", err, tt.wantErr)
 			}

@@ -19,7 +19,7 @@ const (
 )
 
 type Backend interface {
-	Check(context.Context) (bool, error)
+	Check(context.Context) error
 	Address() string
 	Port() uint16
 	Key() Key
@@ -109,20 +109,48 @@ func (m Map) Find(backendType BackendType, address string, port uint16) *Entry {
 	return m[NewKey(backendType, address, port)]
 }
 
-func Watch(ctx context.Context, interval int, tickAction func()) {
+// Watch calls tickAction every interval until ctx is cancelled or
+// tickAction returns an error. A non-positive interval defaults to 5 seconds.
+//
+// If immediate is true, tickAction also runs once synchronously before the
+// periodic ticks start (skipped when ctx is already done). The ticker is
+// created before that first call, so the interval is measured from the call to
+// Watch, not from the end of the immediate tickAction.
+//
+// Watch never returns nil. It returns ctx.Err() when ctx is cancelled, or the
+// error from tickAction, which also stops the loop. Callers can therefore treat
+// any return as "stopped" and use errors.Is(err, ctx.Err()) to tell a
+// cancellation from a failure.
+func Watch(ctx context.Context, interval time.Duration, tickAction func() error, immediate bool) error {
 	if interval <= 0 {
-		interval = 5
+		interval = 5 * time.Second
 	}
 
-	ticker := time.NewTicker(time.Second * time.Duration(interval))
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+
+	if immediate {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+			if err := tickAction(); err != nil {
+				return err
+			}
+		}
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return ctx.Err()
 		case <-ticker.C:
-			tickAction()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := tickAction(); err != nil {
+				return err
+			}
 		}
 	}
 }

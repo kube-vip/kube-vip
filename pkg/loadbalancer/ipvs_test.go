@@ -422,16 +422,21 @@ type fakeBackend struct {
 	healthy bool
 }
 
-func (f *fakeBackend) Check(context.Context) (bool, error) { return f.healthy, nil }
-func (f *fakeBackend) Address() string                     { return f.addr }
-func (f *fakeBackend) Port() uint16                        { return 6443 }
-func (f *fakeBackend) Key() backend.Key                    { return backend.NewKey(backend.Discovery, f.addr, 6443) }
+func (f *fakeBackend) Check(context.Context) error {
+	if f.healthy {
+		return nil
+	}
+	return errors.New("backend unhealthy")
+}
+func (f *fakeBackend) Address() string  { return f.addr }
+func (f *fakeBackend) Port() uint16     { return 6443 }
+func (f *fakeBackend) Key() backend.Key { return backend.NewKey(backend.Discovery, f.addr, 6443) }
 
 // ctxBackend reports healthy only while the probe context is alive, like the
 // Discovery backend whose request fails once its context is cancelled.
 type ctxBackend struct{ fakeBackend }
 
-func (c *ctxBackend) Check(ctx context.Context) (bool, error) { return ctx.Err() == nil, ctx.Err() }
+func (c *ctxBackend) Check(ctx context.Context) error { return ctx.Err() }
 
 // cancellingBackend cancels the probe context from inside Check and then reports
 // unhealthy, like a probe that is interrupted by shutdown or lost leadership. The
@@ -442,11 +447,11 @@ type cancellingBackend struct {
 	cancel context.CancelFunc
 }
 
-func (c *cancellingBackend) Check(ctx context.Context) (bool, error) {
+func (c *cancellingBackend) Check(ctx context.Context) error {
 	if c.cancel != nil {
 		c.cancel()
 	}
-	return ctx.Err() == nil, ctx.Err()
+	return ctx.Err()
 }
 
 func TestLocalForwardingRestart(t *testing.T) {
