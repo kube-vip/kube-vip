@@ -80,7 +80,9 @@ func (c *Common) PerServiceLeader(ctx context.Context, forcedOnly bool) error {
 	return nil
 }
 
-func (c *Common) GlobalLeader(ctx context.Context, leaseName string) {
+// GlobalLeader runs the global services election. retainLease keeps the Lease on
+// cancellation (see election.RunConfig.RetainLeaseOnCancel).
+func (c *Common) GlobalLeader(ctx context.Context, leaseName string, retainLease bool) {
 	wg := sync.WaitGroup{}
 	defer wg.Wait()
 
@@ -100,7 +102,7 @@ func (c *Common) GlobalLeader(ctx context.Context, leaseName string) {
 	if c.svcProcessor != nil {
 		vipProvider = c.svcProcessor.OwnedServiceVIPs
 	}
-	c.runGlobalElectionWithVIPProvider(servicesCtx, c, leaseName, c.config, c.electionMgr, vipProvider)
+	c.runGlobalElectionWithVIPProvider(servicesCtx, c, leaseName, c.config, c.electionMgr, vipProvider, retainLease)
 }
 
 func (c *Common) ServicesNoLeader(ctx context.Context) error {
@@ -160,11 +162,11 @@ func (c *Common) OnNewLeader(identity string) {
 
 func (c *Common) runGlobalElection(ctx context.Context, a election.Actions, leaseName string,
 	config *kubevip.Config, electionManager *election.Manager, vips []string) {
-	c.runGlobalElectionWithVIPProvider(ctx, a, leaseName, config, electionManager, lease.StaticVIPProvider(vips))
+	c.runGlobalElectionWithVIPProvider(ctx, a, leaseName, config, electionManager, lease.StaticVIPProvider(vips), false)
 }
 
 func (c *Common) runGlobalElectionWithVIPProvider(ctx context.Context, a election.Actions, leaseName string,
-	config *kubevip.Config, electionManager *election.Manager, vipProvider lease.VIPProvider) {
+	config *kubevip.Config, electionManager *election.Manager, vipProvider lease.VIPProvider, retainLease bool) {
 
 	log.Debug("starting global election")
 	ns, leaseName := lease.NamespaceName(leaseName, config)
@@ -214,32 +216,47 @@ func (c *Common) runGlobalElectionWithVIPProvider(ctx context.Context, a electio
 	defer wg.Wait()
 
 	run := &election.RunConfig{
-		Config:           config,
-		LeaseID:          leaseID,
-		LeaseAnnotations: map[string]string{},
-		VIPsProvider:     objLease.OwnedVIPs,
-		Mgr:              electionManager,
-		OnStartedLeading: func(ctx context.Context) {
-			if !electionSession.Started() {
-				return
-			}
-			wg.Go(func() {
-				a.OnStartedLeading(ctx)
-				metrics.LeaderTransitionsTotal.WithLabelValues(leaseID.Name()).Inc()
-				metrics.IsLeader.WithLabelValues(config.NodeName, leaseID.Name()).Set(1)
-			})
-		},
-		OnStoppedLeading: func() {
-			if !electionSession.IsCurrent() {
-				return
-			}
-			a.OnStoppedLeading()
-			metrics.IsLeader.WithLabelValues(config.NodeName, leaseID.Name()).Set(0)
-		},
-		OnNewLeader: a.OnNewLeader,
+		Config:              config,
+		LeaseID:             leaseID,
+		LeaseAnnotations:    map[string]string{},
+		VIPsProvider:        objLease.OwnedVIPs,
+		RetainLeaseOnCancel: retainLease,
+		Mgr:                 electionManager,
+		OnNewLeader:         a.OnNewLeader,
 	}
+	setGlobalLeadershipCallbacks(run, electionSession, a, &wg)
 
 	if err := election.RunOrDie(electionCtx, run, config); err != nil {
 		log.Error("leaderelection failed", "err", err, "id", config.NodeName, "name", leaseID.Name())
+	}
+}
+
+func setGlobalLeadershipCallbacks(run *election.RunConfig, electionSession *lease.ElectionSession, a election.Actions, wg *sync.WaitGroup) {
+	// client-go dispatches start asynchronously. Fence a late start before cleanup.
+	var mu sync.Mutex
+	stopped := false
+	run.OnStartedLeading = func(ctx context.Context) {
+		mu.Lock()
+		defer mu.Unlock()
+		if stopped || !electionSession.Started() {
+			return
+		}
+		// The services callback blocks while leading; publish leadership first.
+		metrics.LeaderTransitionsTotal.WithLabelValues(run.LeaseID.Name()).Inc()
+		metrics.IsLeader.WithLabelValues(run.Config.NodeName, run.LeaseID.Name()).Set(1)
+		wg.Go(func() {
+			a.OnStartedLeading(ctx)
+		})
+	}
+	run.OnStoppedLeading = func() {
+		mu.Lock()
+		if stopped || !electionSession.IsCurrent() {
+			mu.Unlock()
+			return
+		}
+		stopped = true
+		mu.Unlock()
+		a.OnStoppedLeading()
+		metrics.IsLeader.WithLabelValues(run.Config.NodeName, run.LeaseID.Name()).Set(0)
 	}
 }

@@ -78,7 +78,7 @@ func (t *Table) StartServices(ctx context.Context) error {
 			return err
 		}
 	} else if t.config.EnableLeaderElection {
-		t.GlobalLeader(ctx, t.config.ServicesLeaseName)
+		t.GlobalLeader(ctx, t.config.ServicesLeaseName, true)
 	} else {
 		if err := t.ServicesNoLeader(ctx); err != nil {
 			return err
