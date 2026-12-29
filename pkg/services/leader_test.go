@@ -17,7 +17,6 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/lease"
 	"github.com/kube-vip/kube-vip/pkg/metrics"
 	"github.com/kube-vip/kube-vip/pkg/servicecontext"
-	"github.com/kube-vip/kube-vip/pkg/utils"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -980,7 +979,7 @@ func TestServiceWatcherWaitGroupDoesNotOwnCampaignRetainedByControlPlane(t *test
 	}
 }
 
-func TestServicesWatcherReturnsWatchErrorWhileControlPlaneRetainsCampaign(t *testing.T) {
+func TestServicesWatcherRelistsAndStopsWhileControlPlaneRetainsCampaign(t *testing.T) {
 	service := &v1.Service{
 		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -994,6 +993,7 @@ func TestServicesWatcherReturnsWatchErrorWhileControlPlaneRetainsCampaign(t *tes
 		},
 	}
 	emitWatchError := make(chan struct{})
+	relisted := make(chan struct{}, 8)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		writer.WriteHeader(http.StatusOK)
@@ -1006,6 +1006,18 @@ func TestServicesWatcherReturnsWatchErrorWhileControlPlaneRetainsCampaign(t *tes
 		switch request.URL.Path {
 		case "/api/v1/namespaces/default/services":
 			encoder := json.NewEncoder(writer)
+			if request.URL.Query().Get("watch") != "true" {
+				if err := encoder.Encode(map[string]any{"kind": "ServiceList", "apiVersion": "v1",
+					"metadata": map[string]any{"resourceVersion": "3"}, "items": []any{service}}); err != nil {
+					t.Errorf("encode Service list: %v", err)
+				}
+				relisted <- struct{}{}
+				return
+			}
+			if request.URL.Query().Get("resourceVersion") == "3" {
+				<-request.Context().Done()
+				return
+			}
 			if err := encoder.Encode(map[string]any{"type": "ADDED", "object": service}); err != nil {
 				t.Errorf("encode Service watch event: %v", err)
 				return
@@ -1092,11 +1104,36 @@ func TestServicesWatcherReturnsWatchErrorWhileControlPlaneRetainsCampaign(t *tes
 		p.electionCoordinators.Wait()
 	})
 
+	svcCtx, err := p.getServiceContext(service.UID)
+	if err != nil || svcCtx == nil {
+		t.Fatalf("Service context before watch error = %v, %v", svcCtx, err)
+	}
+
+	// A terminal watch error now relists instead of ending the watcher.
 	close(emitWatchError)
 	select {
 	case err := <-watchDone:
-		if !utils.IsPanicError(err) {
-			t.Fatalf("ServicesWatcher() error = %v, want non-recoverable watch error", err)
+		t.Fatalf("ServicesWatcher() returned after a recoverable watch error: %v", err)
+	case <-relisted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ServicesWatcher did not relist after the watch error")
+	}
+	// Let the relisted Modified event reach Reconcile.
+	time.Sleep(200 * time.Millisecond)
+	if current, _ := p.getServiceContext(service.UID); current != svcCtx || svcCtx.Ctx.Err() != nil {
+		t.Fatal("relist of an unchanged Service tore down its context")
+	}
+	select {
+	case <-runner.stopping:
+		t.Fatal("Service watch failure stopped a campaign retained for control plane")
+	default:
+	}
+
+	cancelWatch()
+	select {
+	case err := <-watchDone:
+		if err != nil {
+			t.Fatalf("ServicesWatcher() error = %v, want nil after shutdown", err)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("ServicesWatcher remained blocked by a campaign retained for control plane")

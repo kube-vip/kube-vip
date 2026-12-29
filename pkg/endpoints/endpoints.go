@@ -191,6 +191,22 @@ func (p *Processor) cleanupEndpointlessService(svcCtx *servicecontext.Context, s
 	p.handleNoEndpoints(svcCtx, service, instance, lastKnownGoodEndpoint)
 }
 
+// ApplyEvent updates the provider without evaluating endpoints. A caller that
+// replays a multi-object snapshot follows with one Reconcile, so the snapshot
+// is evaluated only once it is complete.
+func (p *Processor) ApplyEvent(svcCtx *servicecontext.Context, service *v1.Service, event watch.Event) error {
+	if p.serviceLocks == nil {
+		return fmt.Errorf("service operation lock is not configured")
+	}
+	p.serviceLocks.Lock(service.UID)
+	defer func() {
+		if err := p.serviceLocks.Unlock(service.UID); err != nil {
+			log.Error("failed to release service lock", "uid", service.UID, "err", err)
+		}
+	}()
+	return p.applyEvent(svcCtx, event)
+}
+
 // applyEvent updates the provider's view of the objects backing this service.
 func (p *Processor) applyEvent(svcCtx *servicecontext.Context, event watch.Event) error {
 	if event.Type == watch.Deleted {

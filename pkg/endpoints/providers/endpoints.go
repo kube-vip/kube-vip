@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/kube-vip/kube-vip/pkg/kubevip"
+	"github.com/kube-vip/kube-vip/pkg/utils"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -33,15 +34,44 @@ func NewEndpoints() Provider {
 
 func (ep *Endpoints) CreateRetryWatcher(ctx context.Context, clientSet *kubernetes.Clientset,
 	service *v1.Service) (*watchtools.RetryWatcher, error) {
+	return ep.createRetryWatcher(ctx, clientSet, service, retryWatcherInitialResourceVersion, false)
+}
+
+// Relist returns the Service's current Endpoints object (if any) and a
+// watcher that resumes from the List resourceVersion.
+func (ep *Endpoints) Relist(ctx context.Context, clientSet *kubernetes.Clientset,
+	service *v1.Service) ([]runtime.Object, *watchtools.RetryWatcher, error) {
+	list, err := clientSet.CoreV1().Endpoints(service.Namespace).List(ctx,
+		metav1.ListOptions{FieldSelector: fields.OneTermEqualSelector("metadata.name", service.Name).String()})
+	if err != nil {
+		return nil, nil, err
+	}
+	objects := make([]runtime.Object, 0, len(list.Items))
+	for i := range list.Items {
+		objects = append(objects, &list.Items[i])
+	}
+	rw, err := ep.createRetryWatcher(ctx, clientSet, service, list.ResourceVersion, true)
+	if err != nil {
+		return nil, nil, utils.WrapPanicError(err, "[%s] relist", ep.label)
+	}
+	return objects, rw, nil
+}
+
+func (ep *Endpoints) createRetryWatcher(ctx context.Context, clientSet *kubernetes.Clientset,
+	service *v1.Service, resourceVersion string, goneEndsWatch bool) (*watchtools.RetryWatcher, error) {
 	fieldSelector := fields.OneTermEqualSelector("metadata.name", service.Name).String()
 
-	rw, err := watchtools.NewRetryWatcherWithContext(ctx, retryWatcherInitialResourceVersion, &cache.ListWatch{
+	rw, err := watchtools.NewRetryWatcherWithContext(ctx, resourceVersion, &cache.ListWatch{
 		WatchFuncWithContext: func(watchCtx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
 			if opts.ResourceVersion == retryWatcherInitialResourceVersion {
 				opts.ResourceVersion = ""
 			}
 			opts.FieldSelector = fieldSelector
-			return clientSet.CoreV1().Endpoints(service.Namespace).Watch(watchCtx, opts)
+			w, err := clientSet.CoreV1().Endpoints(service.Namespace).Watch(watchCtx, opts)
+			if goneEndsWatch {
+				return utils.GoneAsWatchError(w, err)
+			}
+			return w, err
 		},
 	})
 

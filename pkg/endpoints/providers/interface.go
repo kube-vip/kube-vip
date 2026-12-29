@@ -20,6 +20,10 @@ const retryWatcherInitialResourceVersion = "kube-vip-initial"
 type Provider interface {
 	CreateRetryWatcher(context.Context, *kubernetes.Clientset,
 		*v1.Service) (*watchtools.RetryWatcher, error)
+	// Relist lists the Service's current objects and returns a watcher that
+	// resumes from the List resourceVersion. Unlike CreateRetryWatcher (kept
+	// as upstream for other consumers), a 410 Gone on watch open ends it.
+	Relist(context.Context, *kubernetes.Clientset, *v1.Service) ([]runtime.Object, *watchtools.RetryWatcher, error)
 	GetAllEndpoints() ([]string, error)
 	GetLocalEndpoints(string, *kubevip.Config) ([]string, error)
 	GetLabel() string
