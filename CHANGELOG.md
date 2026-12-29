@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- With node labeling enabled, keep advertising a Service whose `service-provided.kube-vip.io` node label Kubernetes would reject because `<name>.<namespace>` or the address list is longer than 63 characters. The label is now skipped with a warning; previously the failed label patch removed the VIP while the Service kept its `EXTERNAL-IP`.
 - Read `kube-vip.io/egress-internal` as a boolean, ignoring surrounding spaces and case, so `"false"` (or `"0"`, `"f"`) disables the internal nftables egress implementation instead of selecting it when `egressWithNftables` is off. An unset or empty value still leaves it off, and a value that is not a boolean still turns it on.
 - Return an error instead of panicking with a nil pointer dereference when control-plane address detection (`cp_detect`, `--autodetectcp`) cannot build a client from the kubeconfig, and report the error of every address when no local API server address works instead of `[<nil>]`.
 - Return a nonzero exit status from `kube-vip manifest rbac` when configuration fails, and keep the help text out of stdout so it is not piped into `kubectl apply`.
