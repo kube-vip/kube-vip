@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -220,18 +221,16 @@ func newHealthCheckHTTPClient(c *kubevip.Config) (*http.Client, error) {
 	}
 
 	transport := defaultTransport.Clone()
+	var initialCACert []byte
 	if c.ControlPlaneHealthCheck.CAPath != "" {
 		caCert, err := os.ReadFile(c.ControlPlaneHealthCheck.CAPath)
 		if err != nil {
 			return nil, fmt.Errorf("reading health check CA cert %q: %w", c.ControlPlaneHealthCheck.CAPath, err)
 		}
 
-		rootCAs, err := x509.SystemCertPool()
-		if err != nil || rootCAs == nil {
-			rootCAs = x509.NewCertPool()
-		}
-		if !rootCAs.AppendCertsFromPEM(caCert) {
-			return nil, fmt.Errorf("health check CA cert %q contains no valid certificates", c.ControlPlaneHealthCheck.CAPath)
+		rootCAs, err := healthCheckRootCAs(c.ControlPlaneHealthCheck.CAPath, caCert)
+		if err != nil {
+			return nil, err
 		}
 
 		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -240,6 +239,7 @@ func newHealthCheckHTTPClient(c *kubevip.Config) (*http.Client, error) {
 		}
 		tlsConfig.RootCAs = rootCAs
 		transport.TLSClientConfig = tlsConfig
+		initialCACert = caCert
 	}
 	if c.ControlPlaneHealthCheck.ClientCertPath != "" {
 		clientCert, err := tls.LoadX509KeyPair(
@@ -258,10 +258,77 @@ func newHealthCheckHTTPClient(c *kubevip.Config) (*http.Client, error) {
 		transport.TLSClientConfig = tlsConfig
 	}
 
-	return &http.Client{
+	client := &http.Client{
 		Timeout:   time.Duration(c.ControlPlaneHealthCheck.TimeoutSeconds) * time.Second,
 		Transport: transport,
-	}, nil
+	}
+	if c.ControlPlaneHealthCheck.CAPath != "" {
+		client.Transport = &caReloadingTransport{
+			caPath:    c.ControlPlaneHealthCheck.CAPath,
+			caCert:    initialCACert,
+			transport: transport,
+		}
+	}
+
+	return client, nil
+}
+
+func healthCheckRootCAs(caPath string, caCert []byte) (*x509.CertPool, error) {
+	rootCAs, err := x509.SystemCertPool()
+	if err != nil || rootCAs == nil {
+		rootCAs = x509.NewCertPool()
+	}
+	if !rootCAs.AppendCertsFromPEM(caCert) {
+		return nil, fmt.Errorf("health check CA cert %q contains no valid certificates", caPath)
+	}
+	return rootCAs, nil
+}
+
+// caReloadingTransport re-reads the CA file before each request, so a rotated
+// CA is trusted without restarting kube-vip. If the file cannot be read or
+// contains no valid certificates, the last valid CA stays in use.
+type caReloadingTransport struct {
+	caPath string
+
+	mu        sync.Mutex
+	caCert    []byte
+	transport *http.Transport
+}
+
+func (t *caReloadingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport, err := t.reloadIfChanged()
+	if err != nil {
+		log.Warn("failed to reload health check CA, using the previous one", "path", t.caPath, "err", err)
+	}
+	return transport.RoundTrip(req)
+}
+
+// reloadIfChanged always returns a usable transport, even with an error.
+func (t *caReloadingTransport) reloadIfChanged() (*http.Transport, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	caCert, err := os.ReadFile(t.caPath)
+	if err != nil {
+		return t.transport, err
+	}
+	if bytes.Equal(caCert, t.caCert) {
+		return t.transport, nil
+	}
+
+	rootCAs, err := healthCheckRootCAs(t.caPath, caCert)
+	if err != nil {
+		return t.transport, err
+	}
+
+	reloaded := t.transport.Clone()
+	reloaded.TLSClientConfig.RootCAs = rootCAs
+	t.transport.CloseIdleConnections()
+	t.transport = reloaded
+	t.caCert = caCert
+	log.Info("reloaded health check CA", "path", t.caPath)
+
+	return t.transport, nil
 }
 
 // cleanupVIPs releases the control plane VIPs after leadership was lost.
