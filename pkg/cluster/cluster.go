@@ -284,6 +284,9 @@ func (cluster *Cluster) cleanupServiceVIPs(c *kubevip.Config, done chan struct{}
 	}
 	for i := range cluster.Network {
 		if cluster.preserveServiceVIP(done, cluster.Network[i].IP()) {
+			// The address stays on the interface for the sibling that keeps
+			// the lease, so this owner only gives up its metric reference.
+			cluster.Network[i].ReleaseAddressMetric()
 			continue
 		}
 		cluster.cleanupVIP(c, cluster.Network[i], 0)
@@ -294,6 +297,9 @@ func (cluster *Cluster) cleanupServiceVIPs(c *kubevip.Config, done chan struct{}
 // ownClaims is the number of ARP claims the caller may still hold itself.
 func (cluster *Cluster) cleanupVIP(c *kubevip.Config, network vip.Network, ownClaims int) {
 	if c.EnableARP && cluster.arpMgr.Count(network.ARPName()) > ownClaims {
+		// The remaining owner deletes the address, so only give up this
+		// network's share of the VIP address metric.
+		network.ReleaseAddressMetric()
 		return
 	}
 

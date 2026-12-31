@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kube-vip/kube-vip/pkg/bgp"
@@ -14,8 +15,12 @@ import (
 	"github.com/kube-vip/kube-vip/pkg/vip"
 	v1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type recordingBGPRoutes struct {
@@ -158,9 +163,159 @@ func TestBGPForwardingNodeAddressFamily(t *testing.T) {
 		ipv4 bool
 		want string
 	}{{true, "192.0.2.2"}, {false, "2001:db8::1"}} {
-		got, err := worker.forwardingNodeAddress(context.Background(), []string{"a", "b"}, nodes, test.ipv4)
-		if err != nil || got != test.want {
-			t.Fatalf("IPv4=%t: next hop = %q, %v; want %q", test.ipv4, got, err, test.want)
+		got, found, err := worker.forwardingNodeAddress(context.Background(), []string{"a", "b"}, nodes, test.ipv4)
+		if err != nil || !found || got != test.want {
+			t.Fatalf("IPv4=%t: next hop = %q, found=%t, %v; want %q", test.ipv4, got, found, err, test.want)
 		}
+	}
+}
+
+// forwardingNodeTestWorker returns a BGP worker whose endpoint provider reports
+// node-a and node-z, so forwarding-node selection has a deterministic order.
+func forwardingNodeTestWorker(t *testing.T, client kubernetes.Interface) (*BGP, *recordingBGPRoutes, *v1.Service, *instance.Instance) {
+	t.Helper()
+	provider := providers.NewEndpointslices()
+	for _, endpoint := range []struct{ slice, node, ip string }{
+		{"a", "node-a", "10.0.0.1"},
+		{"z", "node-z", "10.1.0.1"},
+	} {
+		node := endpoint.node
+		slice := &discoveryv1.EndpointSlice{
+			ObjectMeta:  metav1.ObjectMeta{Name: endpoint.slice},
+			AddressType: discoveryv1.AddressTypeIPv4,
+			Endpoints:   []discoveryv1.Endpoint{{NodeName: &node, Addresses: []string{endpoint.ip}}},
+		}
+		if err := provider.LoadObject(slice, func() {}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorder := &recordingBGPRoutes{}
+	worker := &BGP{
+		generic:   newGeneric(&kubevip.Config{EnableBGP: true}, provider),
+		bgpServer: recorder,
+		client:    client,
+	}
+	service := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", Annotations: map[string]string{kubevip.BGPForwardingNode: "true"}},
+	}
+	inst := &instance.Instance{Clusters: []*cluster.Cluster{{Network: []vip.Network{
+		&bgpTestNetwork{ip: "198.51.100.10", cidr: "198.51.100.10/32"},
+	}}}}
+	return worker, recorder, service, inst
+}
+
+func forwardingNode(name, address string) *v1.Node {
+	return &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Status:     v1.NodeStatus{Addresses: []v1.NodeAddress{{Type: v1.NodeInternalIP, Address: address}}},
+	}
+}
+
+func TestBGPForwardingNodeLookupFailureKeepsAdvertisedRoute(t *testing.T) {
+	client := fake.NewSimpleClientset(forwardingNode("node-a", "192.0.2.1"), forwardingNode("node-z", "192.0.2.2"))
+	client.PrependReactor("get", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "node-a" {
+			return true, nil, apierrors.NewInternalError(errors.New("etcd temporarily unavailable"))
+		}
+		return false, nil, nil
+	})
+	worker, recorder, service, inst := forwardingNodeTestWorker(t, client)
+
+	var configured sync.Map
+	configured.Store("198.51.100.10", true)
+
+	err := worker.processInstance(context.Background(), &configured, service, inst)
+	if err == nil {
+		t.Fatal("a transient node lookup failure should be reported")
+	}
+	if len(recorder.deleted) != 0 {
+		t.Fatalf("transient lookup failure withdrew the VIP: %v", recorder.deleted)
+	}
+	if _, ok := configured.Load("198.51.100.10"); !ok {
+		t.Fatal("transient lookup failure dropped the configured route")
+	}
+	if len(recorder.routes) != 0 {
+		t.Fatalf("unexpected route update during failed lookup: %+v", recorder.routes)
+	}
+}
+
+func TestBGPForwardingNodeLookupRetriesTransientFailure(t *testing.T) {
+	client := fake.NewSimpleClientset(forwardingNode("node-a", "192.0.2.1"), forwardingNode("node-z", "192.0.2.2"))
+	var attempts int32
+	client.PrependReactor("get", "nodes", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "node-a" && atomic.AddInt32(&attempts, 1) <= 2 {
+			return true, nil, apierrors.NewServiceUnavailable("apiserver restarting")
+		}
+		return false, nil, nil
+	})
+	worker, recorder, service, inst := forwardingNodeTestWorker(t, client)
+
+	var configured sync.Map
+	if err := worker.processInstance(context.Background(), &configured, service, inst); err != nil {
+		t.Fatalf("transient lookup failure was not retried: %v", err)
+	}
+	if got := recorder.routes[len(recorder.routes)-1]; got.NextHop != "192.0.2.1" {
+		t.Fatalf("next hop = %s, want node-a after retry", got.NextHop)
+	}
+	if len(recorder.deleted) != 0 {
+		t.Fatalf("retried lookup withdrew the VIP: %v", recorder.deleted)
+	}
+}
+
+func TestBGPForwardingNodeSkipsDeletedNode(t *testing.T) {
+	// node-a is still referenced by its EndpointSlice but the Node object is gone.
+	client := fake.NewSimpleClientset(forwardingNode("node-z", "192.0.2.2"))
+	worker, recorder, service, inst := forwardingNodeTestWorker(t, client)
+
+	var configured sync.Map
+	if err := worker.processInstance(context.Background(), &configured, service, inst); err != nil {
+		t.Fatalf("deleted node should be skipped, not fail the Service: %v", err)
+	}
+	if got := recorder.routes[len(recorder.routes)-1]; got.NextHop != "192.0.2.2" {
+		t.Fatalf("next hop = %s, want the surviving node-z", got.NextHop)
+	}
+	if len(recorder.deleted) != 0 {
+		t.Fatalf("deleting one node withdrew a usable VIP: %v", recorder.deleted)
+	}
+}
+
+func TestBGPForwardingNodeWithoutCandidateWithdrawsRoute(t *testing.T) {
+	// Every referenced node is gone: the route is confirmed stale.
+	client := fake.NewSimpleClientset()
+	worker, recorder, service, inst := forwardingNodeTestWorker(t, client)
+
+	var configured sync.Map
+	configured.Store("198.51.100.10", true)
+
+	if err := worker.processInstance(context.Background(), &configured, service, inst); err == nil {
+		t.Fatal("a missing next hop should be reported")
+	}
+	if len(recorder.deleted) != 1 || recorder.deleted[0] != "198.51.100.10/32" {
+		t.Fatalf("stale route not withdrawn: %v", recorder.deleted)
+	}
+	if _, ok := configured.Load("198.51.100.10"); ok {
+		t.Fatal("withdrawn route stayed configured")
+	}
+}
+
+func TestBGPForwardingNodeCanceledLookupKeepsAdvertisedRoute(t *testing.T) {
+	client := fake.NewSimpleClientset(forwardingNode("node-a", "192.0.2.1"), forwardingNode("node-z", "192.0.2.2"))
+	client.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, context.Canceled
+	})
+	worker, recorder, service, inst := forwardingNodeTestWorker(t, client)
+
+	var configured sync.Map
+	configured.Store("198.51.100.10", true)
+
+	err := worker.processInstance(context.Background(), &configured, service, inst)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled lookup error = %v, want context.Canceled", err)
+	}
+	if len(recorder.deleted) != 0 {
+		t.Fatalf("canceled lookup withdrew the VIP: %v", recorder.deleted)
+	}
+	if _, ok := configured.Load("198.51.100.10"); !ok {
+		t.Fatal("canceled lookup dropped the configured route")
 	}
 }
