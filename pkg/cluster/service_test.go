@@ -851,6 +851,7 @@ func (m *mockNetwork) IPisLinkLocal() bool             { return false }
 func (m *mockNetwork) PrepareRoute() *netlink.Route    { return nil }
 func (m *mockNetwork) RouteHash() string               { return "" }
 func (m *mockNetwork) SetIP(string) error              { return nil }
+func (m *mockNetwork) ReleaseAddressMetric()           {}
 func (m *mockNetwork) SetServicePorts(*corev1.Service) {}
 func (m *mockNetwork) Interface() string               { return "eth0" }
 func (m *mockNetwork) IsDADFAIL() bool                 { return false }
